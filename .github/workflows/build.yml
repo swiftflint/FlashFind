@@ -1,0 +1,48 @@
+# Builds FlashFind on a clean Windows machine. A tag such as v0.1.0 also makes a draft release.
+# Blood calls its Windows support experimental.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install the pinned Blood compiler
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.28 -InstallRoot $env:RUNNER_TEMP\blood -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+      - run: blood build flashfind.main -o build/FlashFind.exe
+      - run: blood test
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item build/FlashFind.exe build/FlashFindSetup.exe
+          (Get-FileHash build/FlashFindSetup.exe).Hash.ToLower() + "  FlashFindSetup.exe" | Set-Content build/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FlashFindSetup
+          path: |
+            build/FlashFindSetup.exe
+            build/SHA256SUMS.txt
+            THIRD-PARTY-NOTICES.md
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: build/FlashFindSetup.exe }
+      - if: startsWith(github.ref, 'refs/tags/v')
+        env: { GH_TOKEN: "${{ github.token }}" }
+        shell: bash
+        run: gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "FlashFind $GITHUB_REF_NAME" build/FlashFindSetup.exe build/SHA256SUMS.txt THIRD-PARTY-NOTICES.md LICENSE
