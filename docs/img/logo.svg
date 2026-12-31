@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="FlashFind">
+<rect width="256" height="256" rx="60" fill="#FFD43B"/>
+<circle cx="111" cy="113" r="65.500" fill="none" stroke="#171B26" stroke-width="19"/>
+<path d="M166 168 208 210" stroke="#171B26" stroke-width="28" stroke-linecap="round"/>
+<polygon points="122,66 80,122 107,122 98,160 143,102 115,102" fill="#171B26"/>
+</svg>
