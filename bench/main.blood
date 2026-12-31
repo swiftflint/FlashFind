@@ -1,0 +1,129 @@
+/// `bench synth N` measures search over N made-up records; `bench walk DIR...` indexes real folders.
+namespace bench
+
+const WORDS: [str; 40] = ["report", "invoice", "photo", "budget", "meeting", "notes", "project", "final", "draft", "summer", "client", "design", "server", "config", "readme", "module", "index", "service", "holiday", "music", "archive", "backup", "january", "march", "contract", "schema", "widget", "launch", "review", "plan", "test", "helper", "render", "engine", "travel", "recipe", "tax", "school", "family", "video"]
+const EXTS: [str; 10] = ["pdf", "docx", "jpg", "png", "txt", "ts", "php", "xlsx", "mp4", "json"]
+
+@overflow(wrap)
+fn step(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+/// A made-up tree with realistic names: about one folder for every twelve files.
+fn synth(n: u64) -> engine.index.Index {
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let ix = engine.index.Index.new()
+    let dirs: Vec<u32> = [ix.add_root("C:\\Data")]
+    while ix.len() < n {
+        let r = step(mut seed)
+        let a = WORDS[r % 40]
+        let b = WORDS[(r >> 8) % 40]
+        let num = (r >> 20) % 10_000
+        let parent = dirs[(r >> 32) % dirs.len()]
+        if (r >> 48) % 13 == 0 {
+            dirs.push(ix.add(parent, "$a $b $num", engine.index.DIR, 0, 1_700_000_000))
+        } else {
+            let e = EXTS[(r >> 40) % 10]
+            let _ = ix.add(parent, "${a}-${b}_${num}.${e}", 0, num.to_u32() * 1000, 1_700_000_000)
+        }
+    }
+    ix
+}
+
+fn us(t: u64) -> u64 { (std.perf.now_ns() - t) / 1000 }
+
+const QUERIES: [str; 11] = ["r", "re", "report", "invoice march", "budget_12", "rprt", "zzzqqq", "ext:pdf plan", "kind:image", "kind:folder travel", "design-server_4821.json"]
+
+fn searches(ix: engine.index.Index, threads: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = engine.search.Options { limit: 40, files: true, folders: true }
+    let worst: u64 = 0
+    let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+    std.sys.Stdio.write_out(" search threads=$threads\n")?
+    for text in QUERIES {
+        let q = engine.query.parse(text, 1_700_000_000)
+        let runs: Vec<u64> = []
+        let found: u64 = 0
+        for _ in 0..15u64 {
+            let t = std.perf.now_ns()
+            let hits = engine.search.run(ix, q, o, 1_700_100_000, threads, clock, 1)
+            runs.push(us(t))
+            found = hits.len()
+        }
+        runs.sort_u64()
+        if runs[13] > worst { worst = runs[13] }
+        std.sys.Stdio.write_out("  query \"$text\" median_us=${runs[7]} p90_us=${runs[13]} hits=$found\n")?
+    }
+    std.sys.Stdio.write_out("  worst_p90_us=$worst\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.Host, winfs.WinFs, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("usage: bench synth N | bench walk DIR...\n")?
+            return 2
+        }
+        if args[0] == "journal" {
+            // `bench journal C:` marks the journal, makes a change nearby, and times finding it.
+            let .Some(m) = winfs.mark(args[1]) else {
+                std.sys.Stdio.write_out("no journal on ${args[1]}\n")?
+                return 1
+            }
+            std.sys.write_text("journal-probe.txt", "x")?
+            let from = winfs.Mark { journal: m.journal, next: if args.len() > 2 { m.next - (std.num.parse_u64(args[2]) ?? 0) } else { m.next } }
+            let t = std.perf.now_ns()
+            match winfs.changed(args[1], from, 50_000) {
+                .Some(dirs) => {
+                    std.sys.Stdio.write_out("journal folders=${dirs.len()} us=${us(t)}\n")?
+                    for i in 0..std.num.min(dirs.len(), 5) { std.sys.Stdio.write_out("  ${dirs[i]}\n")? }
+                }
+                .None => { std.sys.Stdio.write_out("journal cannot answer; rescan\n")? }
+            }
+            std.sys.Fs.remove("journal-probe.txt")?
+            return 0
+        }
+        let t = std.perf.now_ns()
+        let ix = if args[0] == "load" {
+            // `bench load FILE` searches an index kept from an earlier walk.
+            let .Some(old) = store.load_index(args[1])? else { return 1 }
+            std.sys.Stdio.write_out("load_ms=${us(t) / 1000}\n")?
+            let store.Saved { index, .. } = move old
+            move index
+        } else if args[0] == "synth" {
+            synth(std.num.parse_u64(args[1]) ?? 10_000)
+        } else {
+            // A number among the folders sets the reader count.
+            let threads = std.num.parse_u64(args[1]) ?? 8
+            let roots: Vec<str> = [args[i].clone() for i in 1..args.len() if args[i].contains(":")]
+            let into: Mutex<engine.index.Index> = Mutex.new(engine.index.Index.new())
+            let stop: Atomic<bool> = Atomic.new(false)
+            let _ = winfs.build(into, roots, winfs.Rules.new(engine.settings.default_exclude(), true, roots), threads, stop, Atomic.new(0))
+            Mutex.into_inner(move into)
+        }
+        let took = us(t)
+        ix.shrink()
+        let n = ix.len()
+        std.sys.Stdio.write_out("records=$n build_ms=${took / 1000} per_second=${n * 1_000_000 / std.num.max(took, 1)} names=${ix.words()} index_mb=${ix.bytes() / 1_048_576} bytes_per_record=${ix.bytes() / n}\n")?
+        searches(ix, 1)?
+        if n >= 60_000 {
+            searches(ix, 4)?
+            searches(ix, 16)?
+        }
+        if args[0] == "load" && !args.contains("--save") { return 0 }
+        let keep = args.contains("--keep")
+        let path = if keep { "kept-index.db" } else { "bench-index.db" }
+        let _ = try std.sys.Fs.remove(path)
+        let t1 = std.perf.now_ns()
+        store.save_index(path, ix, "k", "")?
+        let saved = us(t1) / 1000
+        let t2 = std.perf.now_ns()
+        let back = store.load_index(path)?
+        let loaded = us(t2) / 1000
+        if !keep { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Stdio.write_out("  sqlite save_ms=$saved load_ms=$loaded same=${back is .Some(_)}\n")?
+    }
+    0
+}

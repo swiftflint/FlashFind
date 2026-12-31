@@ -1,0 +1,12 @@
+/// Command-line measurements of the engine and the filesystem reader.
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "winfs", allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
