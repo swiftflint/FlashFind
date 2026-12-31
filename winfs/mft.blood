@@ -1,0 +1,819 @@
+/// Reads a whole NTFS drive from its Master File Table, the way the fastest search tools do.
+///
+/// Every file has a 1 KB record in one nearly contiguous table, so millions of names arrive with a
+/// few large reads instead of one directory at a time. Opening the volume needs administrator rights,
+/// so this only runs in the short-lived `--scan` process. The volume is opened for reading only.
+namespace winfs
+
+const FSCTL_VOLUME_DATA: u32 = 0x0009_0064
+const FSCTL_FILE_RECORD: u32 = 0x0009_0068
+const FSCTL_FILE_LAYOUT: u32 = 0x0009_0277
+/// Start over, with names, streams, dates, and streams small enough to live in the record itself.
+const LAYOUT_FLAGS: u64 = 0x37
+/// Records one task asks for, and the bytes it takes at a time.
+const LAYOUT_PIECE: u64 = 131_072
+const LAYOUT_BYTES: u64 = 2_097_152
+const END_OF_FILE: u32 = 38
+/// Ways to open the drive for raw reading: read ahead, plain, and without the cache.
+const WAYS: [u32; 3] = [0x0800_0000, 0, 0x2000_0000]
+const ROOT_RECORD: u64 = 5
+/// Records below this belong to NTFS itself.
+const FIRST_USER_RECORD: u64 = 24
+/// Records read and parsed by one task.
+const PIECE: u64 = 4096
+/// Marks a record that is in use, next to the index's own flags.
+const LIVE: u8 = 64
+
+/// A run of records on disk.
+@derive(Copy)
+struct Piece { at: u64, first: u64, count: u64 }
+
+/// What one piece of the table holds. A file has one link per hard link.
+struct Rows {
+    rec: Vec<u32>
+    parent: Vec<u32>
+    names: Vec<u8>
+    off: Vec<u32>
+    stat_rec: Vec<u32>
+    flags: Vec<u8>
+    mtime: Vec<u32>
+    /// Sizes, which can sit in another record than the name.
+    size_rec: Vec<u32>
+    size: Vec<u32>
+}
+
+fn Rows.new() -> Rows { Rows { rec: [], parent: [], names: [], off: [0], stat_rec: [], flags: [], mtime: [], size_rec: [], size: [] } }
+
+fn get16(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+
+fn get32(b: [u8], i: u64) -> u64 { load_u32(b, i).to_u64() }
+
+/// Decodes a run list into (first cluster, clusters) pairs. `.None` for a damaged or sparse list.
+fn runs(b: [u8]) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let at: i64 = 0
+    while i < b.len() && b[i] != 0 {
+        let nl = (b[i] & 15).to_u64()
+        let no = (b[i] >> 4).to_u64()
+        i += 1
+        if nl == 0 || nl > 7 || no == 0 || no > 7 || i + nl + no > b.len() { return .None }
+        let n: u64 = 0
+        for k in 0..nl { n |= b[i + k].to_u64() << (k * 8) }
+        i += nl
+        let d: i64 = 0
+        for k in 0..no { d += b[i + k].to_i64() << (k * 8).to_i64() }
+        if b[i + no - 1] >= 128 { d -= 1i64 << (no * 8).to_i64() }
+        i += no
+        at += d
+        if at < 0 { return .None }
+        out.push((at.to_u64(), n))
+    }
+    .Some(out)
+}
+
+/// Puts back the two bytes NTFS swaps out at the end of each sector. False for a torn record.
+fn repair(mut b: Vec<u8>, at: u64, size: u64) -> bool {
+    let from = at + get16(b, at + 4)
+    let n = get16(b, at + 6)
+    if n == 0 || (n - 1) * 512 > size || from + n * 2 > at + size { return false }
+    for i in 1..n {
+        let end = at + i * 512 - 2
+        if b[end] != b[from] || b[end + 1] != b[from + 1] { return false }
+    }
+    for i in 1..n {
+        let end = at + i * 512 - 2
+        b[end] = b[from + i * 2]
+        b[end + 1] = b[from + i * 2 + 1]
+    }
+    true
+}
+
+/// Reads one record's names, dates and size into `out`.
+fn record(b: [u8], rec: u64, mut out: Rows) {
+    let head = get16(b, 22)
+    if head & 1 == 0 { return }
+    let owner = load_u64(b, 32) & 0xFFFF_FFFF_FFFF
+    let base = if owner == 0 { rec } else { owner }
+    if base < FIRST_USER_RECORD && base != ROOT_RECORD { return }
+    let dir = head & 2 != 0
+    let flags: u8 = LIVE | (if dir { engine.index.DIR } else { 0 })
+    let mtime: u32 = 0
+    let at = get16(b, 20)
+    while at + 24 <= b.len() {
+        let kind = get32(b, at)
+        let len = get32(b, at + 4)
+        if kind == 0xFFFF_FFFF || len < 24 || at + len > b.len() { break }
+        let resident = b[at + 8] == 0
+        let c = at + get16(b, at + 20)
+        if kind == 0x10 && resident && c + 36 <= b.len() {
+            mtime = unix_time(load_u32(b, c + 8), load_u32(b, c + 12))
+            let a = load_u32(b, c + 32)
+            if a & ATTR_HIDDEN != 0 { flags |= engine.index.HIDDEN }
+            if a & ATTR_CLOUD != 0 { flags |= engine.index.CLOUD }
+        }
+        // Name space 2 is the short 8.3 alias.
+        if kind == 0x30 && resident && c + 66 <= b.len() && b[c + 65] != 2 {
+            let n = b[c + 64].to_u64()
+            if c + 66 + n * 2 <= b.len() {
+                let u: Vec<u16> = [get16(b, c + 66 + k * 2).to_u16() for k in 0..n]
+                engine.text.push_utf16(mut out.names, u)
+                out.off.push(out.names.len().to_u32())
+                out.rec.push(base.to_u32())
+                out.parent.push((load_u64(b, c) & 0xFFFF_FFFF).to_u32())
+            }
+        }
+        if kind == 0x80 && b[at + 9] == 0 && !dir {
+            if resident {
+                out.size_rec.push(base.to_u32())
+                out.size.push(engine.index.pack_size(get32(b, at + 16)))
+            } else if at + 56 <= b.len() && load_u64(b, at + 16) == 0 {
+                out.size_rec.push(base.to_u32())
+                out.size.push(engine.index.pack_size(load_u64(b, at + 48)))
+            }
+        }
+        at += len
+    }
+    if owner == 0 {
+        out.stat_rec.push(rec.to_u32())
+        out.flags.push(flags)
+        out.mtime.push(mtime)
+    }
+}
+
+fn volume(drive: str, way: u32) -> u64 needs { WinFs } { WinFs.open(wide("\\\\.\\${drive}"), 0x8000_0000, 7, .None, 3, way, 0) }
+
+fn read_at(h: u64, at: u64, mut buf: Vec<u8>, n: u64) -> bool needs { WinFs } {
+    let got: u32 = 0
+    WinFs.seek(h, at.to_i64(), 0, 0) != 0 && WinFs.read(h, mut buf, n.to_u32(), mut got, 0) != 0 && got.to_u64() == n
+}
+
+/// Reads one answer of FSCTL_QUERY_FILE_LAYOUT into `out`, keeping records `first..first + count`.
+/// Every offset is checked, so an answer of an unexpected shape is refused with false.
+fn layouts(b: [u8], first: u64, count: u64, mut out: Rows) -> bool {
+    if b.len() < 16 { return false }
+    let files = get32(b, 0)
+    let at = get32(b, 4)
+    for _ in 0..files {
+        if at < 16 || at + 40 > b.len() { return false }
+        let next = get32(b, at + 4)
+        let attrs = load_u32(b, at + 12)
+        let rec = load_u64(b, at + 16) & 0xFFFF_FFFF_FFFF
+        let wanted = rec >= first && rec < first + count && (rec >= FIRST_USER_RECORD || rec == ROOT_RECORD)
+        if wanted {
+            let dir = attrs & ATTR_DIR != 0
+            let flags: u8 = LIVE | (if dir { engine.index.DIR } else { 0 }) | (if attrs & ATTR_HIDDEN != 0 { engine.index.HIDDEN } else { 0 }) | (if attrs & ATTR_CLOUD != 0 { engine.index.CLOUD } else { 0 })
+            let mtime: u32 = 0
+            let info = get32(b, at + 32)
+            if info != 0 {
+                if at + info + 40 > b.len() { return false }
+                mtime = unix_time(load_u32(b, at + info + 16), load_u32(b, at + info + 20))
+            }
+            out.stat_rec.push(rec.to_u32())
+            out.flags.push(flags)
+            out.mtime.push(mtime)
+            let n = get32(b, at + 24)
+            let p = at + n
+            while n != 0 {
+                if p + 24 > b.len() { return false }
+                let len = get32(b, p + 16)
+                if len > 510 || p + 24 + len > b.len() { return false }
+                // Flag 2 alone is the short 8.3 alias; together with 1 the name serves as both.
+                if get32(b, p + 4) & 3 != 2 {
+                    let u: [u16; 256] = [0; 256]
+                    for k in 0..len / 2 { u[k] = get16(b, p + 24 + k * 2).to_u16() }
+                    engine.text.push_utf16(mut out.names, u[0..len / 2])
+                    out.off.push(out.names.len().to_u32())
+                    out.rec.push(rec.to_u32())
+                    out.parent.push((load_u64(b, p + 8) & 0xFFFF_FFFF).to_u32())
+                }
+                n = get32(b, p)
+                p += n
+            }
+            let s = get32(b, at + 28)
+            let q = at + s
+            while s != 0 && !dir {
+                if q + 48 > b.len() { return false }
+                let len = get32(b, q + 44)
+                if q + 48 + len > b.len() { return false }
+                // The file's own data has no name: "" or "::$$DATA".
+                if get32(b, q + 36) == 0x80 && (len == 0 || (len >= 4 && b[q + 48] == ':' && b[q + 50] == ':')) {
+                    out.size_rec.push(rec.to_u32())
+                    out.size.push(engine.index.pack_size(load_u64(b, q + 24)))
+                    break
+                }
+                s = get32(b, q + 4)
+                q += s
+            }
+        }
+        if next == 0 { break }
+        at += next
+    }
+    true
+}
+
+/// The question for records `first..first + count`.
+fn layout_ask(first: u64, count: u64, again: bool) -> Vec<u8> {
+    let ask: Vec<u8> = Vec.filled(32, 0)
+    put(mut ask, 0, 1, 4)
+    put(mut ask, 4, if again { LAYOUT_FLAGS ^ 1 } else { LAYOUT_FLAGS }, 4)
+    // Filter by file number.
+    put(mut ask, 8, 2, 4)
+    put(mut ask, 16, first, 8)
+    put(mut ask, 24, first + count - 1, 8)
+    ask
+}
+
+/// Asks NTFS to describe records `first..first + count` in bulk. `.None` when it cannot.
+fn described(drive: str, first: u64, count: u64) -> Option<Rows> needs { WinFs } {
+    let h = volume(drive, 0)
+    if h == BAD_HANDLE { return .None }
+    let out = Rows.new()
+    let buf: Vec<u8> = Vec.filled(LAYOUT_BYTES, 0)
+    let ask = layout_ask(first, count, false)
+    let ok = false
+    loop {
+        let got: u32 = 0
+        if WinFs.control(h, FSCTL_FILE_LAYOUT, .Some(ask), 32, mut buf, LAYOUT_BYTES.to_u32(), mut got, .None) == 0 {
+            // Running out of files is how a complete answer ends.
+            ok = WinFs.last_error() == END_OF_FILE
+            break
+        }
+        if got < 16 || got.to_u64() > LAYOUT_BYTES || !layouts(buf.view_of()[0..got.to_u64()], first, count, mut out) { break }
+        if get32(buf, 0) == 0 {
+            ok = true
+            break
+        }
+        ask = layout_ask(first, count, true)
+    }
+    let _ = WinFs.close(h)
+    if ok { .Some(out) } else { .None }
+}
+
+/// Asks NTFS for records `first..first + count` one by one, from the last to the first: each request
+/// answers with the nearest record in use at or below the one named, so gaps cost nothing.
+fn asked(drive: str, first: u64, count: u64, size: u64) -> Option<Rows> needs { WinFs } {
+    let h = volume(drive, 0)
+    if h == BAD_HANDLE { return .None }
+    let out = Rows.new()
+    let buf: Vec<u8> = Vec.filled(size + 16, 0)
+    let ask: Vec<u8> = Vec.filled(8, 0)
+    let want = first + count
+    let ok = true
+    while want > first {
+        put(mut ask, 0, want - 1, 8)
+        let got: u32 = 0
+        if WinFs.control(h, FSCTL_FILE_RECORD, .Some(ask), 8, mut buf, (size + 16).to_u32(), mut got, .None) == 0 {
+            // Nothing in use at or below the very first records is an answer too.
+            ok = first == 0 && out.rec.len() > 0
+            break
+        }
+        let rec = load_u64(buf, 0) & 0xFFFF_FFFF_FFFF
+        if rec < first || rec >= want { break }
+        if load_u32(buf, 12) == 0x454C_4946 {
+            // The sector marks are normally undone already; then there is nothing to repair.
+            let _ = repair(mut buf, 12, size)
+            record(buf.view_of()[12..12 + size], rec, mut out)
+        }
+        want = rec
+    }
+    let _ = WinFs.close(h)
+    if ok { .Some(out) } else { .None }
+}
+
+fn piece(drive: str, way: u32, p: Piece, size: u64) -> Option<Rows> needs { WinFs } {
+    let h = volume(drive, way)
+    if h == BAD_HANDLE { return .None }
+    let buf: Vec<u8> = Vec.filled(p.count * size, 0)
+    let ok = read_at(h, p.at, mut buf, p.count * size)
+    let _ = WinFs.close(h)
+    if !ok { return .None }
+    .Some(parse(mut buf, p.first, size))
+}
+
+fn parse(mut buf: Vec<u8>, first: u64, size: u64) -> Rows {
+    let out = Rows.new()
+    for k in 0..buf.len() / size {
+        let at = k * size
+        // "FILE"; unused parts of the table are zero, damaged records say "BAAD".
+        if load_u32(buf, at) != 0x454C_4946 || !repair(mut buf, at, size) { continue }
+        record(buf.view_of()[at..at + size], first + k, mut out)
+    }
+    out
+}
+
+/// Adds the whole of `drive` ("C:") under a new root. `.None` when that is not possible: the drive is
+/// not NTFS, the process is not elevated, or the table looks unusual. `why` then says what happened.
+pub fn read_table(mut into: engine.index.Index, drive: str, rules: Rules, threads: u64, mut why: str) -> Option<u64> needs { WinFs, std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let h = volume(drive, 0)
+    if h == BAD_HANDLE {
+        why = "the drive did not open, error ${WinFs.last_error()}"
+        return .None
+    }
+    let shape = shape_of(h)
+    let _ = WinFs.close(h)
+    let .Some((size, records)) = shape else {
+        why = "the drive is not NTFS"
+        return .None
+    }
+    let rows: Vec<Rows> = []
+    // First the bulk request, then the raw table, then record by record: each is slower or more
+    // often refused than the one before.
+    let n = records / LAYOUT_PIECE + 1
+    let bulk = std.tasks.for_n_bounded(n, std.num.max(threads, 16), { i => described(drive, i * LAYOUT_PIECE, LAYOUT_PIECE) })
+    for p in move bulk { if move p is .Some(r) { rows.push(move r) } }
+    let links: u64 = 0
+    for r in rows { links += r.rec.len() }
+    if rows.len() == n && links > 0 { why.push("${records} records described in bulk") } else {
+        why.push("bulk: ${rows.len()} of ${n} pieces after ${(std.perf.now_ns() - began) / 1_000_000} ms, error ${WinFs.last_error()}; ")
+        rows = read_raw(drive, threads, mut why)
+    }
+    if rows.len() == 0 {
+        // Each request may wait for the disk, so many at a time pay off.
+        let n = records / PIECE + 1
+        let parts = std.tasks.for_n_bounded(n, std.num.max(threads, 24), { i => asked(drive, i * PIECE, std.num.min(PIECE, records - std.num.min(i * PIECE, records)), size) })
+        for p in move parts { if move p is .Some(r) { rows.push(move r) } }
+        why.push("${records} records asked for one by one")
+        if rows.len() < n {
+            why.push(", but ${n - rows.len()} of ${n} pieces failed, error ${WinFs.last_error()}")
+            return .None
+        }
+    }
+    let read = std.perf.now_ns()
+    let n = assemble(mut into, "${drive}\\", rows, records, rules)
+    why.push(", read in ${(read - began) / 1_000_000} ms, assembled in ${(std.perf.now_ns() - read) / 1_000_000} ms")
+    .Some(n)
+}
+
+/// Reads the table straight from the disk. Empty when Windows does not allow it.
+fn read_raw(drive: str, threads: u64, mut why: str) -> Vec<Rows> needs { WinFs, std.tasks.Tasks } {
+    let found: Option<Layout> = .None
+    let way: u32 = 0
+    for w in WAYS {
+        let h = volume(drive, w)
+        if h == BAD_HANDLE {
+            why.push("raw: the drive did not open, error ${WinFs.last_error()}; ")
+            return []
+        }
+        let note = ""
+        found = layout(h, mut note)
+        let _ = WinFs.close(h)
+        way = w
+        if found is .Some(_) { break }
+        why.push("${note}; ")
+    }
+    let rows: Vec<Rows> = []
+    let records: u64 = 0
+    if move found is .Some(t) {
+        records = t.records
+        why.push("${records} records in ${t.extents.len()} parts, opened with ${way}")
+        let pieces = cut(t.extents, t.size, records)
+        let parts = std.tasks.for_n_bounded(pieces.len(), threads, { i => piece(drive, way, pieces[i], t.size) })
+        for p in move parts { if move p is .Some(r) { rows.push(move r) } }
+        if rows.len() < pieces.len() {
+            why.push(", only ${rows.len()} of ${pieces.len()} pieces could be read; ")
+            rows = []
+        }
+    }
+    rows
+}
+
+/// Bytes a record and records in the table.
+fn shape_of(h: u64) -> Option<(u64, u64)> needs { WinFs } {
+    let info: Vec<u8> = Vec.filled(128, 0)
+    let got: u32 = 0
+    if WinFs.control(h, FSCTL_VOLUME_DATA, .None, 0, mut info, 128, mut got, .None) == 0 || got < 72 { return .None }
+    let size = get32(info, 48)
+    if size < 512 || size > 4096 { return .None }
+    .Some((size, load_u64(info, 56) / size))
+}
+
+/// Where the table lies: `extents` are (first byte on the drive, bytes), in table order.
+struct Layout { extents: Vec<(u64, u64)>, size: u64, records: u64 }
+
+fn layout(h: u64, mut why: str) -> Option<Layout> needs { WinFs } {
+    let info: Vec<u8> = Vec.filled(128, 0)
+    let got: u32 = 0
+    if WinFs.control(h, FSCTL_VOLUME_DATA, .None, 0, mut info, 128, mut got, .None) == 0 || got < 72 {
+        why = "the drive is not NTFS, error ${WinFs.last_error()}"
+        return .None
+    }
+    let cluster = get32(info, 44)
+    let size = get32(info, 48)
+    let valid = load_u64(info, 56)
+    if size < 512 || size > 4096 || cluster == 0 {
+        why = "unusual record size ${size}"
+        return .None
+    }
+    let zero: Vec<u8> = Vec.filled(4096, 0)
+    if !read_at(h, load_u64(info, 64) * cluster, mut zero, 4096) {
+        why = "the first record could not be read, error ${WinFs.last_error()}"
+        return .None
+    }
+    if load_u32(zero, 0) != 0x454C_4946 || !repair(mut zero, 0, size) {
+        why = "the first record is damaged"
+        return .None
+    }
+    let extents: Vec<(u64, u64)> = []
+    if !add_extents(zero.view_of()[0..size], cluster, mut extents) {
+        why = "the table's own run list is damaged"
+        return .None
+    }
+    // A scattered table does not fit its first record: an attribute list names the records that
+    // hold the rest, and each of those lies in a part that is already known.
+    if total(extents) < valid {
+        let .Some(list) = attribute_list(h, zero.view_of()[0..size], cluster) else {
+            why = "${total(extents)} of ${valid} bytes located and no list of further parts"
+            return .None
+        }
+        for r in further(list) {
+            let rec: Vec<u8> = Vec.filled(size, 0)
+            let .Some(at) = place(extents, r * size) else {
+                why = "record ${r} lies in a part not known yet"
+                return .None
+            }
+            if !read_at(h, at, mut rec, size) || load_u32(rec, 0) != 0x454C_4946 || !repair(mut rec, 0, size) || !add_extents(rec, cluster, mut extents) {
+                why = "record ${r}, which describes further parts, could not be used, error ${WinFs.last_error()}"
+                return .None
+            }
+        }
+    }
+    if total(extents) < valid {
+        why = "only ${total(extents)} of ${valid} bytes located"
+        return .None
+    }
+    .Some(Layout { extents, size, records: valid / size })
+}
+
+fn total(extents: Vec<(u64, u64)>) -> u64 {
+    let n: u64 = 0
+    for e in extents { n += e.1 }
+    n
+}
+
+/// The place on the drive of byte `at` of the table.
+fn place(extents: Vec<(u64, u64)>, at: u64) -> Option<u64> {
+    let left = at
+    for e in extents {
+        if left < e.1 { return .Some(e.0 + left) }
+        left -= e.1
+    }
+    .None
+}
+
+/// The first attribute of a kind without a name of its own: (start, length).
+fn attribute(b: [u8], want: u64) -> Option<(u64, u64)> {
+    let at = get16(b, 20)
+    while at + 24 <= b.len() {
+        let kind = get32(b, at)
+        let len = get32(b, at + 4)
+        if kind == 0xFFFF_FFFF || len < 24 || at + len > b.len() { break }
+        if kind == want && b[at + 9] == 0 { return .Some((at, len)) }
+        at += len
+    }
+    .None
+}
+
+/// Appends the parts that one record's data attribute describes. False when they do not follow on.
+fn add_extents(b: [u8], cluster: u64, mut extents: Vec<(u64, u64)>) -> bool {
+    let .Some(a) = attribute(b, 0x80) else { return true }
+    if b[a.0 + 8] != 1 || a.1 < 64 || load_u64(b, a.0 + 16) * cluster != total(extents) { return false }
+    let from = get16(b, a.0 + 32)
+    if from >= a.1 { return false }
+    let .Some(list) = runs(b[a.0 + from..a.0 + a.1]) else { return false }
+    for r in list { extents.push((r.0 * cluster, r.1 * cluster)) }
+    true
+}
+
+/// The contents of a record's attribute list, which may itself lie elsewhere on the drive.
+fn attribute_list(h: u64, b: [u8], cluster: u64) -> Option<Vec<u8>> needs { WinFs } {
+    let .Some(a) = attribute(b, 0x20) else { return .None }
+    let out: Vec<u8> = []
+    if b[a.0 + 8] == 0 {
+        let c = a.0 + get16(b, a.0 + 20)
+        let n = get32(b, a.0 + 16)
+        if c + n > a.0 + a.1 { return .None }
+        out.push_bytes(b[c..c + n])
+        return .Some(out)
+    }
+    if a.1 < 64 { return .None }
+    let size = load_u64(b, a.0 + 48)
+    let from = get16(b, a.0 + 32)
+    if from >= a.1 || size > 1_048_576 { return .None }
+    let .Some(list) = runs(b[a.0 + from..a.0 + a.1]) else { return .None }
+    for r in list {
+        let part: Vec<u8> = Vec.filled(cluster, 0)
+        for k in 0..r.1 {
+            if out.len() >= size { break }
+            if !read_at(h, (r.0 + k) * cluster, mut part, cluster) { return .None }
+            out.push_bytes(part)
+        }
+    }
+    if out.len() < size { return .None }
+    out.truncate(size)
+    .Some(out)
+}
+
+/// The records, other than the first, that describe unnamed data, in table order.
+fn further(list: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 26 <= list.len() {
+        let len = get16(list, at + 4)
+        if len < 26 { break }
+        let r = load_u64(list, at + 16) & 0xFFFF_FFFF_FFFF
+        if get32(list, at) == 0x80 && list[at + 6] == 0 && r != 0 && !out.contains(r) { out.push(r) }
+        at += len
+    }
+    out
+}
+
+/// Splits the table into pieces of whole records.
+fn cut(extents: Vec<(u64, u64)>, size: u64, all: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let first: u64 = 0
+    for e in extents {
+        let n = std.num.min(e.1 / size, all - first)
+        let k: u64 = 0
+        while k < n {
+            let c = std.num.min(PIECE, n - k)
+            out.push(Piece { at: e.0 + k * size, first: first + k, count: c })
+            k += c
+        }
+        first += n
+    }
+    out
+}
+
+/// Turns the links into an index, parents first, starting at the drive's root.
+fn assemble(mut into: engine.index.Index, root: str, rows: Vec<Rows>, records: u64, rules: Rules) -> u64 {
+    let n = records + 1
+    let flags: Vec<u8> = Vec.filled(n, 0)
+    let mtime: Vec<u32> = Vec.filled(n, 0)
+    let size: Vec<u32> = Vec.filled(n, 0)
+    // `begin[p]..begin[p + 1]` in `order` are the links inside folder `p`, by a counting sort.
+    let begin: Vec<u32> = Vec.filled(n + 1, 0)
+    let links: u64 = 0
+    for r in rows {
+        for i in 0..r.stat_rec.len() {
+            flags[r.stat_rec[i].to_u64()] = r.flags[i]
+            mtime[r.stat_rec[i].to_u64()] = r.mtime[i]
+        }
+        for i in 0..r.size_rec.len() { if r.size_rec[i].to_u64() < n { size[r.size_rec[i].to_u64()] = r.size[i] } }
+        for p in r.parent {
+            if p.to_u64() < n { begin[p.to_u64() + 1] += 1 }
+        }
+        links += r.parent.len()
+    }
+    for i in 0..n { begin[i + 1] += begin[i] }
+    let next = begin.clone()
+    let order: Vec<(u32, u32)> = Vec.filled(links, (0, 0))
+    for k in 0..rows.len() {
+        for i in 0..rows[k].parent.len() {
+            let p = rows[k].parent[i].to_u64()
+            if p >= n { continue }
+            order[next[p].to_u64()] = (k.to_u32(), i.to_u32())
+            next[p] += 1
+        }
+    }
+    let before = into.len()
+    let queue: Vec<(u32, u32)> = [(ROOT_RECORD.to_u32(), into.add_root(root))]
+    let at: u64 = 0
+    while at < queue.len() {
+        let (dir, id) = queue[at]
+        at += 1
+        for j in begin[dir.to_u64()].to_u64()..begin[dir.to_u64() + 1].to_u64() {
+            let r = rows[order[j].0.to_u64()]
+            let i = order[j].1.to_u64()
+            let rec = r.rec[i].to_u64()
+            if rec >= n || rec < FIRST_USER_RECORD || flags[rec] & LIVE == 0 { continue }
+            let f = flags[rec] & (LIVE ^ 0xFF)
+            if f & engine.index.HIDDEN != 0 && !rules.hidden { continue }
+            let name = r.names.view_of()[r.off[i].to_u64()..r.off[i + 1].to_u64()]
+            let is_dir = f & engine.index.DIR != 0
+            if skipped(rules, name, is_dir) { continue }
+            let new = into.add(id, name, f, size[rec], mtime[rec])
+            if !is_dir || new == engine.index.NONE { continue }
+            if rules.paths.len() > 0 && rules.excludes(into.path(new.to_u64())) { continue }
+            // Each folder is entered once, so damaged links cannot loop.
+            flags[rec] = 0
+            queue.push((rec.to_u32(), new))
+        }
+    }
+    into.len() - before
+}
+
+fn put(mut b: Vec<u8>, at: u64, v: u64, n: u64) { for i in 0..n { b[at + i] = ((v >> (i * 8)) & 255).to_u8() } }
+
+/// A record the way NTFS lays it out, with sector marks applied.
+fn sample(name: str, parent: u64, dir: bool, hidden: bool, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(1024, 0)
+    put(mut b, 0, 0x454C_4946, 4)
+    put(mut b, 4, 48, 2)
+    put(mut b, 6, 3, 2)
+    put(mut b, 20, 56, 2)
+    put(mut b, 22, if dir { 3 } else { 1 }, 2)
+    let at: u64 = 56
+    put(mut b, at, 0x10, 4)
+    put(mut b, at + 4, 72, 4)
+    put(mut b, at + 16, 48, 4)
+    put(mut b, at + 20, 24, 2)
+    // 2024-01-01T00:00:00Z
+    put(mut b, at + 24 + 8, (1_704_067_200 + 11_644_473_600) * 10_000_000, 8)
+    put(mut b, at + 24 + 32, if hidden { 2 } else { 0x20 }, 4)
+    at += 72
+    let w = std.utf16.utf8_to_utf16(name)
+    let len = (24 + 66 + w.len() * 2 + 7) / 8 * 8
+    put(mut b, at, 0x30, 4)
+    put(mut b, at + 4, len, 4)
+    put(mut b, at + 16, 66 + w.len() * 2, 4)
+    put(mut b, at + 20, 24, 2)
+    put(mut b, at + 24, parent | (7u64 << 48), 8)
+    b[at + 24 + 64] = w.len().to_u8()
+    b[at + 24 + 65] = 1
+    for i in 0..w.len() { put(mut b, at + 24 + 66 + i * 2, w[i].to_u64(), 2) }
+    at += len
+    if !dir {
+        put(mut b, at, 0x80, 4)
+        put(mut b, at + 4, 72, 4)
+        b[at + 8] = 1
+        put(mut b, at + 48, size, 8)
+        at += 72
+    }
+    put(mut b, at, 0xFFFF_FFFF, 4)
+    put(mut b, 48, 0xABCD, 2)
+    for i in 1..3u64 {
+        let end = i * 512 - 2
+        b[48 + i * 2] = b[end]
+        b[48 + i * 2 + 1] = b[end + 1]
+        put(mut b, end, 0xABCD, 2)
+    }
+    b
+}
+
+test "a file table becomes an index, whatever order its records are in" {
+    let buf: Vec<u8> = Vec.filled(24 * 1024, 0)
+    // Record 24 is a file whose folder comes later in the table.
+    buf.push_bytes(sample("r\u{E9}sum\u{E9}.pdf", 26, false, false, 3_000_000_000))
+    buf.push_bytes(sample("Users", 5, true, false, 0))
+    buf.push_bytes(sample("me", 25, true, false, 0))
+    buf.push_bytes(sample("secret.txt", 26, false, true, 10))
+    buf.push_bytes(sample("orphan.txt", 900, false, false, 10))
+    let torn = sample("torn.txt", 26, false, false, 1)
+    torn[510] = 0
+    buf.push_bytes(torn)
+    let rows: Vec<Rows> = [parse(mut buf, 0, 1024)]
+    let ix = engine.index.Index.new()
+    assert assemble(mut ix, "C:\\", rows, 40, Rules.new([], false, [])) == 4
+    let at = ix.find("C:\\Users\\me\\r\u{E9}sum\u{E9}.pdf")
+    assert at != engine.index.NONE
+    assert ix.mtime[at.to_u64()] == 1_704_067_200
+    assert engine.index.unpack_size(ix.size[at.to_u64()]) >= 2_999_990_000
+    let all = engine.index.Index.new()
+    assert assemble(mut all, "C:\\", rows, 40, Rules.new([], true, [])) == 5
+}
+
+test "run lists, with a step backwards" {
+    let r = runs([0x21, 0x18, 0x34, 0x56, 0x11, 0x02, 0xF0, 0x00]) ?? []
+    assert r.len() == 2
+    assert r[0].0 == 0x5634 && r[0].1 == 0x18
+    assert r[1].0 == 0x5624 && r[1].1 == 2
+    assert runs([0x01, 0x05]) is .None
+}
+
+test "reads land where they are asked to" {
+    provide { WinFs } {
+        let h = WinFs.open(wide("C:\\Windows\\explorer.exe"), 0x8000_0000, 7, .None, 3, 0x0800_0000, 0)
+        assert h != BAD_HANDLE
+        let a: Vec<u8> = Vec.filled(8192, 0)
+        let b: Vec<u8> = Vec.filled(4096, 0)
+        assert WinFs.seek(h, 0, 0, 0) != 0
+        let got: u32 = 0
+        assert WinFs.read(h, mut a, 8192, mut got, 0) != 0
+        assert got == 8192
+        assert read_at(h, 4096, mut b, 4096)
+        assert a[0] == 0x4D && std.slice.eq(a.view_of()[4096..8192], b.view_of())
+        let _ = WinFs.close(h)
+    }
+}
+
+/// A record whose data attribute starts at cluster `from` and has one run.
+fn part(from: u64, lcn: u64, n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(1024, 0)
+    put(mut b, 20, 56, 2)
+    put(mut b, 56, 0x80, 4)
+    put(mut b, 60, 72, 4)
+    b[64] = 1
+    put(mut b, 72, from, 8)
+    put(mut b, 88, 64, 2)
+    b[120] = 0x21
+    b[121] = n.to_u8()
+    put(mut b, 122, lcn, 2)
+    put(mut b, 128, 0xFFFF_FFFF, 4)
+    b
+}
+
+test "a scattered table is pieced together" {
+    let e: Vec<(u64, u64)> = []
+    assert add_extents(part(0, 100, 4), 4096, mut e)
+    assert add_extents(part(4, 900, 2), 4096, mut e)
+    assert !add_extents(part(9, 50, 2), 4096, mut e)
+    assert total(e) == 6 * 4096
+    assert place(e, 5 * 4096 + 7) == .Some(901 * 4096 + 7)
+    assert place(e, 6 * 4096) is .None
+    let p = cut(e, 1024, 22)
+    assert p.len() == 2 && p[1].first == 16 && p[1].count == 6 && p[1].at == 900 * 4096
+    let list: Vec<u8> = Vec.filled(96, 0)
+    for i in 0..3u64 {
+        put(mut list, i * 32, 0x80, 4)
+        put(mut list, i * 32 + 4, 32, 2)
+        put(mut list, i * 32 + 16, [0u64, 15, 77][i] | (3u64 << 48), 8)
+    }
+    assert further(list) == [15, 77]
+}
+
+test "repairing a record that is already whole changes nothing" {
+    let raw = sample("a.txt", 5, false, false, 9)
+    assert repair(mut raw, 0, 1024)
+    let whole = raw.clone()
+    assert !repair(mut raw, 0, 1024)
+    assert raw == whole
+}
+
+/// One file the way FSCTL_QUERY_FILE_LAYOUT describes it.
+fn layout_sample(rec: u64, attrs: u64, names: Vec<(str, u64, u64)>, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(40, 0)
+    put(mut b, 0, 1, 4)
+    put(mut b, 12, attrs, 4)
+    put(mut b, 16, rec | (7u64 << 48), 8)
+    put(mut b, 24, 40, 4)
+    for i in 0..names.len() {
+        let u = std.utf16.utf8_to_utf16(names[i].0)
+        let at = b.len()
+        let len = (24 + u.len() * 2 + 7) / 8 * 8
+        for _ in 0..len { b.push(0) }
+        if i + 1 < names.len() { put(mut b, at, len, 4) }
+        put(mut b, at + 4, names[i].2, 4)
+        put(mut b, at + 8, names[i].1 | (3u64 << 48), 8)
+        put(mut b, at + 16, u.len() * 2, 4)
+        for k in 0..u.len() { put(mut b, at + 24 + k * 2, u[k].to_u64(), 2) }
+    }
+    let s = b.len()
+    put(mut b, 28, s, 4)
+    // A named stream first, then the data.
+    for _ in 0..56 + 64 { b.push(0) }
+    put(mut b, s + 4, 56, 4)
+    put(mut b, s + 24, 99, 8)
+    put(mut b, s + 36, 0x80, 4)
+    put(mut b, s + 44, 4, 4)
+    b[s + 48] = ':'
+    b[s + 50] = 'z'
+    let d = s + 56
+    put(mut b, d + 24, size, 8)
+    put(mut b, d + 36, 0x80, 4)
+    put(mut b, d + 44, 14, 4)
+    b[d + 48] = ':'
+    b[d + 50] = ':'
+    let e = b.len()
+    put(mut b, 32, e, 4)
+    for _ in 0..56 { b.push(0) }
+    put(mut b, e + 16, (1_704_067_200 + 11_644_473_600) * 10_000_000, 8)
+    b
+}
+
+test "a bulk answer is understood and a damaged one refused" {
+    let files = [
+        layout_sample(5, 0x10, [(".", 5, 3)], 0)
+        layout_sample(40, 0x10, [("Work", 5, 3)], 0)
+        layout_sample(41, 0x22, [("REPORT~1.PDF", 40, 2), ("Report final.pdf", 40, 1), ("Copy \u{e9}.pdf", 5, 0)], 5_000)
+        layout_sample(900, 0x20, [("outside.txt", 5, 3)], 1)
+    ]
+    let b: Vec<u8> = Vec.filled(16, 0)
+    put(mut b, 0, 4, 4)
+    put(mut b, 4, 16, 4)
+    for i in 0..4u64 {
+        let at = b.len()
+        b.push_bytes(files[i])
+        if i < 3 { put(mut b, at + 4, files[i].len(), 4) }
+    }
+    let r = Rows.new()
+    assert layouts(b, 0, 100, mut r)
+    let ix = engine.index.Index.new()
+    let n = assemble(mut ix, "C:\\", [r], 100, Rules.new([], true, ["C:\\"]))
+    assert n == 4
+    let at = ix.find("C:\\Work\\Report final.pdf").to_u64()
+    assert engine.index.unpack_size(ix.size[at]) == 5_000
+    assert ix.mtime[at] == 1_704_067_200
+    assert ix.flags[at] & engine.index.HIDDEN != 0
+    assert ix.find("C:\\Copy \u{e9}.pdf") != engine.index.NONE
+    assert ix.find("C:\\outside.txt") == engine.index.NONE
+    // Cut off or scrambled anywhere, the reader answers without reading past the end.
+    for cut in 0..b.len() {
+        let bad = Rows.new()
+        let _ = layouts(b.view_of()[0..cut], 0, 100, mut bad)
+        let c = b.clone()
+        c[cut] = 255
+        let _ = layouts(c, 0, 100, mut bad)
+    }
+}

@@ -1,0 +1,224 @@
+/// Directory listing and the parallel tree walk that builds an index.
+namespace winfs
+
+const ATTR_HIDDEN: u32 = 2
+const ATTR_DIR: u32 = 0x10
+/// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
+const ATTR_CLOUD: u32 = 0x44_1000
+const ATTR_REPARSE: u32 = 0x400
+/// Set on tags that stand for another path (symlinks, junctions). OneDrive placeholders do not set
+/// it, so those folders are still read.
+const TAG_SURROGATE: u32 = 0x2000_0000
+
+/// What to leave out. Names match whole entries at any depth, `*.ext` matches files, and an entry
+/// with a backslash matches one path.
+pub struct Rules {
+    pub names: Vec<Vec<u8>>
+    pub exts: Vec<Vec<u8>>
+    pub paths: Vec<Vec<u8>>
+    pub hidden: bool
+    /// The chosen folders. Their own location is never a reason to leave something out: picking a
+    /// folder inside AppData means wanting it.
+    pub roots: Vec<str>
+}
+
+pub fn Rules.new(patterns: [str], hidden: bool, roots: Vec<str>) -> Rules {
+    let r = Rules { names: [], exts: [], paths: [], hidden, roots: roots.clone() }
+    for p in patterns {
+        let t = p.trim()
+        if t.len() == 0 { continue }
+        if t.starts_with("*.") {
+            r.exts.push(engine.text.fold_bytes(t[2..]))
+        } else if t.contains("\\") {
+            r.paths.push(engine.text.fold_bytes(t))
+        } else {
+            r.names.push(engine.text.fold_bytes(t))
+        }
+    }
+    r
+}
+
+fn skipped(r: Rules, name: [u8], dir: bool) -> bool {
+    for n in r.names { if engine.text.same_name(name, n) { return true } }
+    if !dir && r.exts.len() > 0 {
+        let e = engine.text.ext_of(name)
+        for x in r.exts { if engine.text.same_name(e, x) { return true } }
+    }
+    false
+}
+
+/// True when `path` is excluded itself or sits below an excluded name or path.
+pub fn Rules.excludes(r: Rules, path: str) -> bool {
+    for p in r.paths { if under(path, p) { return true } }
+    let b: [u8] = path
+    let from: u64 = 0
+    for root in r.roots { if root.len() >= from && under(path, root) { from = root.len() } }
+    for i in from..b.len() + 1 {
+        if i == b.len() || b[i] == '\\' {
+            if i > from && skipped(r, b[from..i], true) { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// True when `path` is `root` or lies inside it.
+pub fn under(path: [u8], root: [u8]) -> bool {
+    if path.len() < root.len() || !engine.text.same_name(path[..root.len()], root) { return false }
+    path.len() == root.len() || path[root.len()] == '\\' || root[root.len() - 1] == '\\'
+}
+
+/// Reads one directory into `out`. Answers false when it cannot be opened, for example when access
+/// is denied. `links` gets the positions of junctions and symlinks, which must not be followed.
+pub fn list(dir: str, rules: Rules, mut out: engine.index.Listing, mut links: Vec<u64>) -> bool needs { WinFs } {
+    out.clear()
+    links.clear()
+    let pat = wide(if dir.ends_with("\\") { "${dir}*" } else { "${dir}\\*" })
+    let d = FindData.zero()
+    // Level 1 skips 8.3 names; flag 2 asks NTFS for large batches.
+    let h = WinFs.first(pat, 1, mut d, 0, 0, 2)
+    if h == BAD_HANDLE { return false }
+    let from: u64 = 0
+    loop {
+        let n: u64 = 0
+        while n < 260 && d.name[n] != 0 { n += 1 }
+        let dot = d.name[0] == '.' && (n == 1 || (n == 2 && d.name[1] == '.'))
+        let hidden = d.attrs & ATTR_HIDDEN != 0
+        if !dot && (rules.hidden || !hidden) {
+            from = out.names.len()
+            engine.text.push_utf16(mut out.names, d.name[0..n])
+            let is_dir = d.attrs & ATTR_DIR != 0
+            if skipped(rules, out.names.view_of()[from..], is_dir) {
+                out.names.truncate(from)
+            } else {
+                if is_dir && d.attrs & ATTR_REPARSE != 0 && d.tag & TAG_SURROGATE != 0 { links.push(out.len()) }
+                let flags: u8 = (if is_dir { engine.index.DIR } else { 0 }) | (if hidden { engine.index.HIDDEN } else { 0 }) | (if d.attrs & ATTR_CLOUD != 0 { engine.index.CLOUD } else { 0 })
+                out.finish(flags, (d.size_hi.to_u64() << 32) | d.size_lo.to_u64(), unix_time(d.written_lo, d.written_hi))
+            }
+        }
+        if WinFs.next(h, mut d) == 0 { break }
+    }
+    let _ = WinFs.end(h)
+    true
+}
+
+/// Folders one task reads before it hands the rest back to be shared out again.
+const SHARE: u64 = 48
+
+/// Reads `todo` and what is below it, adding entries to `ix`, until `most` folders have been read or
+/// `stop` is set. Folders not reached yet stay in `todo`.
+fn descend(mut ix: engine.index.Index, mut todo: Vec<u32>, rules: Rules, most: u64, stop: Atomic<bool>) needs { WinFs } {
+    let l = engine.index.Listing.new()
+    let links: Vec<u64> = []
+    let read: u64 = 0
+    while read < most {
+        if stop.load(.Relaxed) { return }
+        let .Some(d) = todo.try_pop() else { return }
+        read += 1
+        let path = ix.path(d.to_u64())
+        if rules.paths.len() > 0 && rules.excludes(path) { continue }
+        if !list(path, rules, mut l, mut links) { continue }
+        todo.append_move(add_dirs(mut ix, d, l, links))
+    }
+}
+
+/// Reads new directories found by a sync.
+pub fn fill(mut ix: engine.index.Index, move dirs: Vec<u32>, rules: Rules) needs { WinFs } {
+    let todo = move dirs
+    let stop: Atomic<bool> = Atomic.new(false)
+    descend(mut ix, mut todo, rules, std.u64.MAX, stop)
+}
+
+/// A piece of the tree read on its own: entry 0 stands for its top, `left` is what was not reached.
+struct Part { ix: engine.index.Index, left: Vec<u32> }
+
+fn subtree(path: str, rules: Rules, stop: Atomic<bool>) -> Part needs { WinFs } {
+    let ix = engine.index.Index.new()
+    let left: Vec<u32> = [ix.add_root(path)]
+    descend(mut ix, mut left, rules, SHARE, stop)
+    Part { ix, left }
+}
+
+/// Which folders to read first: the user's own, then programs, then clutter.
+fn rank(ix: engine.index.Index, d: u32) -> u64 {
+    if ix.flags[d.to_u64()] & engine.index.NOISY != 0 { return 2 }
+    let at = d
+    loop {
+        let p = ix.parent[at.to_u64()]
+        if p == engine.index.NONE { return 1 }
+        // Any place below a drive's Users folder, or below a root the user picked by name.
+        if ix.parent[p.to_u64()] == engine.index.NONE {
+            return if ix.name(p.to_u64()).len() > 3 || engine.text.same_name(ix.name(at.to_u64()), "users") { 0 } else { 1 }
+        }
+        at = p
+    }
+    1
+}
+
+fn enqueue(mut waiting: Vec<Vec<u32>>, ix: engine.index.Index, dirs: Vec<u32>) {
+    for d in dirs { waiting[rank(ix, d)].push(d) }
+}
+
+/// Adds `roots` to the index with up to `threads` readers. Each task reads a few dozen folders and
+/// hands back the rest, so one huge folder never leaves the other readers idle. Reading happens
+/// outside the lock and every batch is added as it arrives, so searches work all the while.
+/// `seen` counts what has been read. Ends early once `stop` is set, and then returns false.
+pub fn build(into: Mutex<engine.index.Index>, roots: [str], rules: Rules, threads: u64, stop: Atomic<bool>, seen: Atomic<u64>) -> bool needs { WinFs, std.tasks.Tasks } {
+    let waiting: Vec<Vec<u32>> = [[], [], []]
+    for r in roots {
+        into.with { mut ix => {
+            let first: Vec<u32> = [ix.add_root(r)]
+            enqueue(mut waiting, ix, first)
+        } }
+    }
+    loop {
+        if stop.load(.Relaxed) { return false }
+        let batch: Vec<u32> = []
+        for q in 0..3u64 {
+            while batch.len() < threads * 6 {
+                let .Some(d) = waiting[q].try_pop() else { break }
+                batch.push(d)
+            }
+        }
+        if batch.len() == 0 { return true }
+        let paths = into.with { mut ix => paths_of(ix, batch) }
+        let parts = std.tasks.for_n_bounded(batch.len(), threads, { i => subtree(paths[i], rules, stop) })
+        if stop.load(.Relaxed) { return false }
+        into.with { mut ix => graft_all(mut ix, batch, parts, mut waiting) }
+        let n: u64 = 0
+        for p in parts { n += p.ix.len() - 1 }
+        let _ = seen.fetch_add(n, .Relaxed)
+    }
+    true
+}
+
+fn paths_of(ix: engine.index.Index, ids: Vec<u32>) -> Vec<str> { [ix.path(d.to_u64()) for d in ids] }
+
+fn graft_all(mut ix: engine.index.Index, batch: Vec<u32>, parts: Vec<Part>, mut waiting: Vec<Vec<u32>>) {
+    for k in 0..parts.len() {
+        // Entry `n` of a part lands at `base + n - 1`; entry 0 is the folder already here.
+        let base = ix.len().to_u32()
+        ix.graft(batch[k], parts[k].ix)
+        let left: Vec<u32> = [base + n - 1 for n in parts[k].left if n > 0]
+        enqueue(mut waiting, ix, left)
+    }
+}
+
+/// Adds one listing and returns the folders in it that should be read next.
+fn add_dirs(mut ix: engine.index.Index, d: u32, l: engine.index.Listing, links: Vec<u64>) -> Vec<u32> {
+    let dirs: Vec<u32> = []
+    let base = ix.len()
+    ix.add_listing(d, l, mut dirs)
+    [id for id in dirs if !links.contains(id.to_u64() - base)]
+}
+
+test "exclusion rules" {
+    let r = Rules.new(["node_modules", "*.tmp", "C:\\Users\\me\\Private"], false, ["D:\\node_modules\\keep"])
+    assert r.excludes("C:\\code\\node_modules\\x")
+    assert r.excludes("c:\\users\\me\\private\\a.txt")
+    assert !r.excludes("C:\\Users\\me\\Privateer")
+    assert !r.excludes("D:\\node_modules\\keep\\x")
+    assert r.excludes("D:\\node_modules\\keep\\node_modules")
+    assert skipped(r, "a.TMP", false)
+    assert !skipped(r, "a.tmpx", false)
+}

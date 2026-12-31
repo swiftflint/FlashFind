@@ -1,0 +1,96 @@
+/// The NTFS change journal, read without administrator rights.
+///
+/// `FSCTL_READ_USN_JOURNAL` needs an elevated volume handle. `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`
+/// accepts a plain handle to the volume's root folder and returns the same records with the names
+/// blanked. The parent's file id is kept, which is all we need: it says which folders to re-read.
+namespace winfs
+
+const FSCTL_QUERY: u32 = 0x000900F4
+const FSCTL_READ_UNPRIVILEGED: u32 = 0x000903AB
+const FLAG_BACKUP: u32 = 0x0200_0000
+
+/// A place in one volume's journal.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub journal: u64, pub next: u64 }
+
+fn root_handle(drive: str) -> u64 needs { WinFs } {
+    // FILE_TRAVERSE | SYNCHRONIZE, shared for everything.
+    WinFs.open(wide("${drive}\\"), 0x0010_0020, 7, .None, 3, FLAG_BACKUP, 0)
+}
+
+fn load_u64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v |= b[at + i].to_u64() << (i * 8) }
+    v
+}
+
+fn load_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn store_u64(mut b: Vec<u8>, at: u64, v: u64) { for i in 0..8u64 { b[at + i] = (v >> (i * 8)).to_u8() } }
+
+/// The journal's current end for a drive such as "C:". `.None` when the volume has no journal
+/// (FAT, exFAT, most network drives); callers then fall back to a full rescan.
+pub fn mark(drive: str) -> Option<Mark> needs { WinFs } {
+    let h = root_handle(drive)
+    if h == BAD_HANDLE { return .None }
+    let out: Vec<u8> = Vec.filled(80, 0)
+    let got: u32 = 0
+    let ok = WinFs.control(h, FSCTL_QUERY, .None, 0, mut out, 80, mut got, .None)
+    let _ = WinFs.close(h)
+    if ok == 0 || got < 56 { return .None }
+    .Some(Mark { journal: load_u64(out, 0), next: load_u64(out, 16) })
+}
+
+/// The folders that changed since `from`. `.None` means the journal no longer reaches back that
+/// far, was recreated, or saw more than `limit` folders change: rescan instead.
+pub fn changed(drive: str, from: Mark, limit: u64) -> Option<Vec<str>> needs { WinFs } {
+    let h = root_handle(drive)
+    if h == BAD_HANDLE { return .None }
+    let ids: Set<u64> = Set.new()
+    let ok = read_parents(h, from, limit, mut ids)
+    let out: Vec<str> = []
+    if ok {
+        let buf: Vec<u16> = Vec.filled(1024, 0)
+        for id in ids.items_view() {
+            let f = WinFs.open_id(h, FileId { size: 24, kind: 0, id, high: 0 }, 0x80, 7, 0, FLAG_BACKUP)
+            // A folder deleted since then has no path; its own parent is in the journal too.
+            if f == BAD_HANDLE { continue }
+            let n = WinFs.final_path(f, mut buf, 1024, 0).to_u64()
+            let _ = WinFs.close(f)
+            if n < 5 || n >= 1024 { continue }
+            let path: Vec<u8> = []
+            engine.text.push_utf16(mut path, buf.view_of()[4..n])
+            out.push(std.text.from_utf8_lossy(path))
+        }
+    }
+    let _ = WinFs.close(h)
+    if ok { .Some(out) } else { .None }
+}
+
+fn read_parents(h: u64, from: Mark, limit: u64, mut ids: Set<u64>) -> bool needs { WinFs } {
+    let input: Vec<u8> = Vec.filled(40, 0)
+    let out: Vec<u8> = Vec.filled(65_536, 0)
+    store_u64(mut input, 0, from.next)
+    // Every reason, no waiting.
+    for i in 8..12u64 { input[i] = 0xFF }
+    store_u64(mut input, 32, from.journal)
+    loop {
+        let got: u32 = 0
+        if WinFs.control(h, FSCTL_READ_UNPRIVILEGED, .Some(input), 40, mut out, 65_536, mut got, .None) == 0 { return false }
+        let end = got.to_u64()
+        if end <= 8 { return true }
+        let at: u64 = 8
+        while at + 60 <= end {
+            let size = load_u32(out, at).to_u64()
+            if size < 60 { return false }
+            // Version 2 records hold the parent's 64-bit id at byte 16.
+            if out[at + 4] == 2 { ids.insert(load_u64(out, at + 16)) }
+            at += size
+        }
+        if ids.len() > limit { return false }
+        store_u64(mut input, 0, load_u64(out, 0))
+    }
+    false
+}

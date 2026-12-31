@@ -1,0 +1,68 @@
+/// The Win32 boundary for directory reads and the change journal.
+/// Contracts: every `[u16]` path ends in a zero; handles are closed by the function that opened them;
+/// buffers are only borrowed for the length of the call. All calls here are thread-safe in Win32.
+namespace winfs
+
+pub const BAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// `WIN32_FIND_DATAW` (592 bytes).
+@repr(C) @derive(Copy)
+pub struct FindData {
+    pub attrs: u32
+    pub created_lo: u32
+    pub created_hi: u32
+    pub accessed_lo: u32
+    pub accessed_hi: u32
+    pub written_lo: u32
+    pub written_hi: u32
+    pub size_hi: u32
+    pub size_lo: u32
+    /// The reparse tag when `attrs` has FILE_ATTRIBUTE_REPARSE_POINT.
+    pub tag: u32
+    pub reserved: u32
+    pub name: [u16; 260]
+    pub alt: [u16; 14]
+}
+
+/// `FILE_ID_DESCRIPTOR` with a 64-bit file id (24 bytes).
+@repr(C) @derive(Copy)
+pub struct FileId { pub size: u32, pub kind: u32, pub id: u64, pub high: u64 }
+
+shareable extern service WinFs {
+    fn first(@ptr path: [u16], level: u32, mut data: FindData, op: u32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn next(h: u64, mut data: FindData) -> i32 = "FindNextFileW"
+    fn end(h: u64) -> i32 = "FindClose"
+    fn open(@ptr path: [u16], access: u32, share: u32, sec: Option<std.ffi.Ptr<u8>>, disp: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn read(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, ov: u64) -> i32 = "ReadFile"
+    fn last_error() -> u32 = "GetLastError"
+    fn seek(h: u64, to: i64, now: u64, how: u32) -> i32 = "SetFilePointerEx"
+    fn control(h: u64, code: u32, @ptr input: Option<[u8]>, input_len: u32, @ptr mut out: [u8], out_len: u32, mut got: u32, ov: Option<std.ffi.Ptr<u8>>) -> i32 = "DeviceIoControl"
+    fn open_id(volume: u64, id: FileId, access: u32, share: u32, sec: u64, flags: u32) -> u64 = "OpenFileById"
+    fn final_path(h: u64, @ptr mut out: [u16], cap: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+}
+
+pub fn FindData.zero() -> FindData {
+    FindData { attrs: 0, created_lo: 0, created_hi: 0, accessed_lo: 0, accessed_hi: 0, written_lo: 0, written_hi: 0, size_hi: 0, size_lo: 0, tag: 0, reserved: 0, name: [0; 260], alt: [0; 14] }
+}
+
+/// A path as zero-terminated UTF-16. Long paths get the `\\?\` prefix, which lifts the 260 limit.
+pub fn wide(path: str) -> Vec<u16> {
+    let long = path.len() > 240 && !path.starts_with("\\\\")
+    let v = std.utf16.utf8_to_utf16(if long { "\\\\?\\${path}" } else { path.clone() })
+    v.push(0)
+    v
+}
+
+/// Any text as zero-terminated UTF-16, unchanged.
+pub fn wide_raw(text: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(text)
+    v.push(0)
+    v
+}
+
+/// Seconds since 1970 from a FILETIME; 0 for dates before that.
+pub fn unix_time(lo: u32, hi: u32) -> u32 {
+    let t = ((hi.to_u64() << 32) | lo.to_u64()) / 10_000_000
+    if t < 11_644_473_600 { 0 } else { (t - 11_644_473_600).to_u32() }
+}

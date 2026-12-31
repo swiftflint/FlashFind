@@ -1,0 +1,14 @@
+/// Reads directories and the NTFS change journal. All filesystem FFI lives here.
+Package {
+    name: "winfs"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "engine" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "FindFirstFileExW", "FindNextFileW", "FindClose",
+            "CreateFileW", "CloseHandle", "ReadFile", "GetLastError", "SetFilePointerEx", "DeviceIoControl", "OpenFileById", "GetFinalPathNameByHandleW",
+        ]
+    } }
+}
