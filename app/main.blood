@@ -1,0 +1,272 @@
+/// FlashFind: starts the workers and runs the message loop, which owns all window state.
+namespace flashfind
+
+pub const VERSION: str = "0.1.0"
+pub const CLASS: str = "FlashFindWindow"
+const PREFS_CLASS: str = "FlashFindSettings"
+
+fn wall() -> (u64, i64) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    ((t.ns / 1_000_000_000).to_u64(), (try std.sys.Clock.zone_offset(t)).ok() ?? 0)
+}
+
+fn exe_path() -> str needs { Shell } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let n = Shell.exe_path(0, mut buf, 1024).to_u64()
+    let out: Vec<u8> = []
+    engine.text.push_utf16(mut out, buf.view_of()[0..n])
+    std.text.from_utf8_lossy(out)
+}
+
+fn make_window(class: str, title: str, ex: u32, icon: u64) -> u64 needs { User, Shell } {
+    let inst = Shell.module(0)
+    let c = WndClass {
+        size: 80, style: 0, proc: User.wndproc().raw(), cls_extra: 0, wnd_extra: 0, instance: inst, icon,
+        cursor: User.load_cursor(0, 32512), background: 0, menu: 0, name: pinned(class), icon_small: icon,
+    }
+    let _ = User.register_class(c)
+    // WS_POPUP; the size comes with the first frame.
+    User.create(ex, winfs.wide(class), winfs.wide(title), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst, 0)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    if false { let _ = wndproc(0, 0, 0, 0) }
+    provide { std.Unsafe, User, Draw, Shell, Com, winfs.WinFs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let hidden = args.contains("--hidden")
+        let exe = exe_path()
+        let quiet = args.contains("--quiet")
+        if args.contains("--uninstall") { return flashfind.install.uninstall(quiet) }
+        let setup = std.text.lower(exe).ends_with("setup.exe")
+        if args.contains("--install") || setup { return flashfind.install.install(exe, quiet) }
+        // A second start only shows the first one's window.
+        let other = User.find_window(winfs.wide(CLASS), 0)
+        if other != 0 && !args.contains("--scan") && data_name(args) == "main" {
+            let _ = User.allow_foreground(std.u32.MAX)
+            let _ = Shell.post(other, WM_SUMMON, 0, 0)
+            return 0
+        }
+        // Per-monitor scaling, version 2.
+        let _ = User.dpi_aware(-4)
+        let dir = data_dir(args)
+        std.sys.Fs.make_dir_all(dir)?
+        let user_db = "${dir}\\user.db"
+        let index_db = "${dir}\\index.db"
+
+        let set = engine.settings.Settings.new("")
+        set.roots = flashfind.shell.fixed_drives()
+        let first_roots = set.roots.clone()
+        for p in (try store.load_settings(user_db)).ok() ?? [] { set.apply(p.0, p.1) }
+
+        if args.contains("--scan") {
+            let ok = flashfind.work.scan(dir, set)
+            let hwnd = tell(args)
+            if hwnd != 0 { let _ = Shell.post(hwnd, WM_SCANNED, if ok { 0 } else { 1 }, 0) }
+            return if ok { 0 } else { 1 }
+        }
+        let .Some(fonts) = flashfind.gfx.Fonts.open() else {
+            let _ = Shell.message_box(0, winfs.wide("FlashFind needs Direct2D and DirectWrite, which this PC does not have."), winfs.wide("FlashFind"), 0x10)
+            return 1
+        }
+        let u = flashfind.ui.Ui.new(fonts, set, dir, exe)
+        u.first_roots = move first_roots
+        u.first = !((try std.sys.Fs.exists(index_db)).ok() ?? false)
+        // Setup starts the program this way when the user chose the quick start.
+        if args.contains("--fast-read") { u.scan() }
+        u.home = flashfind.work.parent_of(flashfind.shell.folder(flashfind.shell.DESKTOP))
+        let cores = std.num.min(std.num.max(std.os.cpu_count() / 2, 2), 16)
+        let large: u64 = 0
+        let small: u64 = 0
+        let _ = Shell.extract_icon(winfs.wide(exe), 0, mut large, mut small, 1)
+        u.icon = small
+        // LAYERED | TOPMOST | TOOLWINDOW, and LAYERED | APPWINDOW for settings.
+        u.hwnd = make_window(CLASS, "FlashFind", 0x80088, large)
+        u.prefs_hwnd = make_window(PREFS_CLASS, "FlashFind settings", 0xC0000, large)
+        u.restyle()
+        u.bind_hotkey()
+        u.tray()
+        let c = wall()
+        u.clock = c.0
+        u.zone = c.1
+        if !u.hotkey_ok {
+            u.balloon("Shortcut not available", "Another program uses ${flashfind.ui.hotkey_name(u.set.hotkey_mods, u.set.hotkey_key)}. Click this icon to open FlashFind, or choose another shortcut in settings.")
+        }
+        if !hidden { u.summon() }
+
+        let inbox: Mutex<flashfind.work.Inbox> = Mutex.new(flashfind.work.Inbox.new())
+        let index: Mutex<engine.index.Index> = Mutex.new(engine.index.Index.new())
+        let watch_roots: Mutex<Vec<str>> = Mutex.new(flashfind.work.unjournaled(u.set.roots))
+        let latest: Atomic<u64> = Atomic.new(0)
+        let hwnd: Atomic<u64> = Atomic.new(u.hwnd)
+        let epoch: Atomic<u64> = Atomic.new(0)
+        let stop: Atomic<bool> = Atomic.new(false)
+        let seen: Atomic<u64> = Atomic.new(0)
+        let halt: Atomic<bool> = Atomic.new(false)
+        let asks: std.sync.Channel<flashfind.work.Ask> = std.sync.Channel.new(0)
+        let errands: std.sync.Channel<flashfind.work.Errand> = std.sync.Channel.new(0)
+        let chores: std.sync.Channel<flashfind.work.Chore> = std.sync.Channel.new(0)
+        defer { let _ = Mutex.into_inner(move inbox) }
+        defer { let _ = Mutex.into_inner(move index) }
+        defer { let _ = Mutex.into_inner(move watch_roots) }
+        defer std.sync.Channel.release(move asks)
+        defer std.sync.Channel.release(move errands)
+        defer std.sync.Channel.release(move chores)
+
+        let _ = errands.try_send(.Apps)
+        let _ = chores.try_send(.Start { settings: u.set.clone() })
+        u.text_changed = true
+        let first_set = u.set.clone()
+        scope {
+            let a = fork { flashfind.work.searcher(inbox, index, latest, hwnd, asks, user_db, first_set, cores) }
+            let b = fork { flashfind.work.indexer(inbox, index, hwnd, epoch, stop, halt, seen, chores, index_db) }
+            let d = fork { flashfind.work.watcher(epoch, stop, watch_roots, chores) }
+            let e = fork { flashfind.work.sheller(inbox, hwnd, errands, asks) }
+
+            let last_apps = std.perf.now_ns()
+            let m = Msg { hwnd: 0, message: 0, pad: 0, w: 0, l: 0, time: 0, x: 0, y: 0, private: 0 }
+            loop {
+                // Send on what the last message led to.
+                if u.text_changed {
+                    u.text_changed = false
+                    let ticket = latest.fetch_add(1, .AcqRel) + 1
+                    let _ = asks.try_send(.Query { text: u.field.text.clone(), ticket })
+                }
+                for x in std.mem.replace(mut u.asks, []) { let _ = asks.try_send(x.clone()) }
+                for x in std.mem.replace(mut u.errands, []) { let _ = errands.try_send(x.clone()) }
+                for x in std.mem.replace(mut u.chores, []) {
+                    if x is .Start { settings } {
+                        let r = flashfind.work.unjournaled(settings.roots)
+                        watch_roots.with { mut w => { w = r.clone() } }
+                    }
+                    let _ = chores.try_send(x.clone())
+                }
+                if u.quitting { break }
+                if User.get_message(mut m, 0, 0, 0) <= 0 { break }
+                let launcher = m.hwnd == u.hwnd
+                u.reading = seen.load(.Relaxed)
+                let prefs = m.hwnd == u.prefs_hwnd
+                match m.message {
+                    0x312 => {
+                        if u.shown && !u.closing { u.dismiss() } else {
+                            let c = wall()
+                            u.clock = c.0
+                            u.zone = c.1
+                            u.summon()
+                            u.chores.push(.Fresh)
+                            // Store apps install without touching any folder we watch.
+                            if std.perf.now_ns() - last_apps > 600_000_000_000 {
+                                last_apps = std.perf.now_ns()
+                                u.errands.push(.Apps)
+                            }
+                        }
+                    }
+                    WM_WORK => {
+                        let got = inbox.with { mut b => flashfind.work.drain(mut b) }
+                        u.absorb(move got, latest.load(.Acquire))
+                    }
+                    WM_SUMMON => {
+                        u.summon()
+                        u.chores.push(.Fresh)
+                    }
+                    WM_QUIT_APP => { u.quitting = true }
+                    WM_SCANNED => {
+                        if m.w == 2 {
+                            // Two readers on one disk only slow each other down.
+                            if u.scan_began() { halt.store(true, .Release) }
+                        } else {
+                            if m.w == 0 { halt.store(true, .Release) }
+                            u.scan_ended(m.w == 0)
+                        }
+                        u.refresh()
+                    }
+                    WM_SETTINGS => { u.show_prefs(std.num.min(m.w, 9)) }
+                    // Only for test data: writes what the launcher shows to a file.
+                    WM_DESCRIBE => {
+                        if data_name(args) != "main" {
+                            let _ = (try std.sys.write_text("${dir}\\state.tmp", u.describe())).ok()
+                            let _ = (try std.sys.Fs.rename("${dir}\\state.tmp", "${dir}\\state-${m.w}.txt")).ok()
+                        }
+                    }
+                    WM_TRAY => {
+                        if m.l == 0x202 { u.summon() }
+                        if m.l == 0x205 { u.menu() }
+                    }
+                    0x113 => u.timer(m.w)
+                    0x100 | 0x104 => {
+                        let used = if launcher { u.key(m.w, m.l & 0x4000_0000 != 0) } else if prefs { u.prefs_key(m.w) } else { false }
+                        if !used { let _ = User.translate(m) }
+                    }
+                    0x102 => { if launcher { u.typed(m.w) } else if prefs { u.prefs_typed(m.w) } }
+                    // Alt on its own would otherwise open an invisible system menu.
+                    0x101 | 0x105 | 0x106 => {}
+                    0x200 => { if launcher { u.moved(m.l) } else if prefs { u.prefs_moved(m.l) } }
+                    0x201 => { if launcher { u.pressed(m.l) } else if prefs { u.prefs_pressed(m.l) } }
+                    0x20A => { if launcher { u.wheel(m.w) } else if prefs { u.prefs_wheel(m.w) } }
+                    // ACTIVATE: focus went to another program.
+                    0x8006 => { if launcher && m.w & 0xFFFF == 0 && u.set.hide_on_blur { u.dismiss() } }
+                    // SETTINGCHANGE: the Windows theme or accent may be different now.
+                    0x801A => {
+                        if launcher {
+                            let was = u.pal.dark
+                            u.restyle()
+                            if was != u.pal.dark { u.remake() }
+                            u.refresh()
+                        }
+                    }
+                    0x8232 => {
+                        if launcher { u.dropped() } else if prefs {
+                            let r = Rect { l: 0, t: 0, r: 0, b: 0 }
+                            let _ = User.window_rect(u.prefs_hwnd, mut r)
+                            u.px = r.l
+                            u.py = r.t
+                        }
+                    }
+                    0x82E0 => {
+                        let scale = (m.w & 0xFFFF).to_f32() / 96.0
+                        if launcher { u.fit(scale) } else if prefs && u.open_prefs { u.fit_prefs(scale) }
+                        u.refresh()
+                    }
+                    0x8010 => { if launcher { u.dismiss() } else { u.close_prefs() } }
+                    0x8016 => { u.quitting = true }
+                    _ => { let _ = User.dispatch(m) }
+                }
+            }
+            let _ = User.show(u.hwnd, 0)
+            let _ = User.show(u.prefs_hwnd, 0)
+            let _ = User.unhotkey(u.hwnd, 1)
+            u.set.tray = false
+            u.tray()
+            // A search or a folder read in progress ends early; saved data is always consistent.
+            latest.store(0, .Release)
+            stop.store(true, .Release)
+            halt.store(true, .Release)
+            let _ = chores.try_send(.Save)
+            asks.close()
+            errands.close()
+            chores.close()
+            let _ = a.join()
+            let _ = b.join()
+            let _ = d.join()
+            let _ = e.join()
+        }
+    }
+    0
+}
+
+/// The window waiting for a scan, from `--tell`.
+fn tell(args: Vec<str>) -> u64 {
+    for i in 0..args.len() { if args[i] == "--tell" && i + 1 < args.len() { return std.num.parse_u64(args[i + 1]) ?? 0 } }
+    0
+}
+
+/// `--data NAME` keeps a separate set of data, used by the tests so they never touch the user's own.
+fn data_name(args: Vec<str>) -> str {
+    for i in 0..args.len() { if args[i] == "--data" && i + 1 < args.len() { return args[i + 1].clone() } }
+    "main"
+}
+
+fn data_dir(args: Vec<str>) -> str needs { Shell } {
+    let name = data_name(args)
+    let base = flashfind.shell.folder(flashfind.shell.LOCAL_DATA)
+    if name == "main" { "${base}\\FlashFind\\data" } else if name.contains(":") { name } else { "${base}\\FlashFind\\${name}" }
+}

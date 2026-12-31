@@ -1,0 +1,194 @@
+/// Everything asked of the Windows shell: the application list, icons, previews and opening things.
+/// Runs on its own single-threaded COM thread, so a slow shell extension never holds up typing.
+namespace flashfind.shell
+
+const IID_ITEM: str = "43826d1e-e718-42ee-bc55-a1e261c37bfe"
+const IID_IMAGE: str = "bcc18b79-ba16-442f-80c4-8a59c30c463b"
+const IID_ENUM: str = "70629033-e363-4a28-a567-0db78006e6d7"
+const BHID_ENUM: str = "94f60519-2850-4924-aa5a-d15e84868039"
+const CLSID_OPEN: str = "dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7"
+const IID_OPEN: str = "d57c7288-d4ad-4768-be02-9d969532d960"
+
+pub const DESKTOP: str = "b4bfcc3a-db2c-424c-b029-7fe99a87c641"
+pub const DOCUMENTS: str = "fdd39ad0-238f-46af-adb4-6c85480369c7"
+pub const DOWNLOADS: str = "374de290-123f-4565-9164-39c4925e467b"
+pub const PICTURES: str = "33e28130-4e1e-4676-835a-98395c3bc3bb"
+pub const MUSIC: str = "4bd8d571-6d19-48d3-be97-422220080e43"
+pub const VIDEOS: str = "18989b1d-99b5-455b-841c-ab7c74e4ddfc"
+pub const LOCAL_DATA: str = "f1b32785-6fba-4fcf-9d55-7b8e7f157091"
+pub const PROGRAMS: str = "a77f5d77-2e2b-44c3-a6a2-aba601054a51"
+pub const COMMON_PROGRAMS: str = "0139d44e-6afe-49f2-8690-3dafcae6ffb8"
+
+/// A GUID in the byte order COM expects.
+pub fn guid(s: str) -> Vec<u8> {
+    let hex: Vec<u8> = []
+    let bytes: [u8] = s
+    for b in bytes { if b != '-' { hex.push(if b >= 'a' { b - 'a' + 10 } else { b - '0' }) } }
+    let raw: Vec<u8> = [hex[i * 2] * 16 + hex[i * 2 + 1] for i in 0..16u64]
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    [raw[order[i]] for i in 0..16u64]
+}
+
+pub fn folder(id: str) -> str needs { flashfind.Shell } {
+    let p: u64 = 0
+    if flashfind.Shell.known_folder(guid(id), 0, 0, mut p) != 0 { return "" }
+    let s = flashfind.read_wide(p)
+    flashfind.Shell.com_free(p)
+    s
+}
+
+/// Uninstallers and help links crowd out what people look for.
+fn worth_showing(title: str, id: str) -> bool {
+    let t = std.text.lower(title)
+    if t.contains("uninstall") || t.starts_with("readme") || t.starts_with("release notes") { return false }
+    let i = std.text.lower(id)
+    !(i.starts_with("http") || i.ends_with(".url") || i.ends_with(".txt") || i.ends_with(".chm") || i.ends_with(".html"))
+}
+
+/// The root of every built-in drive, such as "C:\\". USB and network drives can be added by hand.
+pub fn fixed_drives() -> Vec<str> needs { flashfind.Shell } {
+    let bits = flashfind.Shell.drives()
+    let out: Vec<str> = []
+    for i in 0..26u32 {
+        if bits & (1u32 << i) == 0 { continue }
+        let letter: Vec<u8> = ['A' + i.to_u8(), ':', '\\']
+        let root = std.text.from_utf8_lossy(letter)
+        if flashfind.Shell.drive_type(winfs.wide(root)) == 3 { out.push(move root) }
+    }
+    out
+}
+
+/// Lists the Applications folder: Start menu shortcuts and Store apps, already merged by Windows.
+pub fn list_apps() -> Vec<engine.provide.App> needs { std.Unsafe, flashfind.Shell, flashfind.Com } {
+    let out: Vec<engine.provide.App> = []
+    let root: u64 = 0
+    if flashfind.Shell.item(winfs.wide("shell:AppsFolder"), 0, guid(IID_ITEM), mut root) != 0 { return out }
+    let list: u64 = 0
+    let ok = flashfind.Com.bind_handler(flashfind.slot(root, 3), root, 0, guid(BHID_ENUM), guid(IID_ENUM), mut list)
+    flashfind.drop_com(root)
+    if ok != 0 { return out }
+    loop {
+        let it: u64 = 0
+        let got: u32 = 0
+        if flashfind.Com.next_item(flashfind.slot(list, 3), list, 1, mut it, mut got) != 0 || got == 0 { break }
+        let title = item_name(it, 0)
+        let id = item_name(it, 0x8001_8001)
+        flashfind.drop_com(it)
+        if title.len() > 0 && id.len() > 0 && worth_showing(title, id) { out.push(engine.provide.App { title: move title, target: "shell:AppsFolder\\${id}" }) }
+    }
+    flashfind.drop_com(list)
+    out
+}
+
+fn item_name(it: u64, kind: u32) -> str needs { std.Unsafe, flashfind.Shell, flashfind.Com } {
+    let p: u64 = 0
+    if flashfind.Com.display_name(flashfind.slot(it, 5), it, kind, mut p) != 0 { return "" }
+    let s = flashfind.read_wide(p)
+    flashfind.Shell.com_free(p)
+    s
+}
+
+/// Premultiplied BGRA pixels.
+pub struct Image { pub w: u32, pub h: u32, pub data: Vec<u8> }
+
+/// The shell's picture of an item: its icon, or with `thumb` a thumbnail when there is one.
+pub fn image(target: str, px: u32, thumb: bool) -> Option<Image> needs { std.Unsafe, flashfind.Shell, flashfind.Com } {
+    let it: u64 = 0
+    if flashfind.Shell.item(winfs.wide(target), 0, guid(IID_IMAGE), mut it) != 0 { return .None }
+    let bmp: u64 = 0
+    // RESIZETOFIT for thumbnails, ICONONLY for icons.
+    let r = flashfind.Com.image(flashfind.slot(it, 3), it, px.to_u64() | (px.to_u64() << 32), if thumb { 0 } else { 4 }, mut bmp)
+    flashfind.drop_com(it)
+    if r != 0 || bmp == 0 { return .None }
+    let out = pixels(bmp)
+    let _ = flashfind.Shell.delete_object(bmp)
+    out
+}
+
+fn pixels(bmp: u64) -> Option<Image> needs { flashfind.Shell } {
+    let b = flashfind.BitmapInfo { kind: 0, w: 0, h: 0, stride: 0, planes: 0, bits: 0, pad: 0, data: 0 }
+    if flashfind.Shell.object(bmp, 32, mut b) == 0 || b.w <= 0 || b.h <= 0 || b.w > 1024 || b.h > 1024 { return .None }
+    let n = b.w.to_u64() * b.h.to_u64() * 4
+    let data: Vec<u8> = Vec.filled(n, 0)
+    let head = flashfind.Bmi { size: 40, w: b.w, h: -b.h, planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, important: 0, quad: 0 }
+    let dc = flashfind.Shell.screen_dc(0)
+    let got = flashfind.Shell.dib_bits(dc, bmp, 0, b.h.to_u32(), mut data, mut head, 0)
+    let _ = flashfind.Shell.release_dc(0, dc)
+    if got == 0 { return .None }
+    // Pictures without an alpha channel come back fully transparent.
+    let any = false
+    let i: u64 = 3
+    while i < n {
+        if data[i] != 0 {
+            any = true
+            break
+        }
+        i += 4
+    }
+    if !any {
+        i = 3
+        while i < n {
+            data[i] = 255
+            i += 4
+        }
+    }
+    .Some(Image { w: b.w.to_u32(), h: b.h.to_u32(), data: move data })
+}
+
+/// Opens a file, folder, application or link. False when Windows refused.
+pub fn open(target: str, admin: bool) -> bool needs { flashfind.Shell } {
+    let verb: Option<Vec<u16>> = if admin { .Some(winfs.wide("runas")) } else { .None }
+    match verb {
+        .Some(v) => flashfind.Shell.execute(0, .Some(v), winfs.wide(target), .None, .None, 1) > 32
+        .None => flashfind.Shell.execute(0, .None, winfs.wide(target), .None, .None, 1) > 32
+    }
+}
+
+pub fn run(file: str, args: str, show: i32) -> bool needs { flashfind.Shell } {
+    flashfind.Shell.execute(0, .None, winfs.wide(file), .Some(winfs.wide(args)), .None, show) > 32
+}
+
+/// True in the Store edition, which runs from an installed package. The Store takes no program that
+/// asks for administrator rights, and Windows itself handles its setup and its start at sign-in.
+pub fn boxed() -> bool needs { flashfind.Shell } {
+    let n: u32 = 0
+    // 15700: this process has no package.
+    flashfind.Shell.package(mut n, 0) != 15700
+}
+
+/// Starts a program with administrator rights. False when the user says no.
+pub fn elevate(file: str, args: str) -> bool needs { flashfind.Shell } {
+    flashfind.Shell.execute(0, .Some(winfs.wide("runas")), winfs.wide(file), .Some(winfs.wide_raw(args)), .None, 0) > 32
+}
+
+/// Shows an item selected in its folder.
+pub fn reveal(path: str) -> bool needs { flashfind.Shell } { run("explorer.exe", "/select,\"${path}\"", 1) }
+
+/// Asks the user for a folder; an empty string means they cancelled.
+pub fn pick_folder(owner: u64) -> str needs { std.Unsafe, flashfind.Shell, flashfind.Com } {
+    let d: u64 = 0
+    if flashfind.Shell.com_create(guid(CLSID_OPEN), 0, 1, guid(IID_OPEN), mut d) != 0 { return "" }
+    // PICKFOLDERS | FORCEFILESYSTEM
+    let _ = flashfind.Com.set_u32(flashfind.slot(d, 9), d, 0x60)
+    let out = ""
+    if flashfind.Com.show_dialog(flashfind.slot(d, 3), d, owner) == 0 {
+        let it: u64 = 0
+        if flashfind.Com.out_ptr(flashfind.slot(d, 20), d, mut it) == 0 {
+            out = item_name(it, 0x8005_8000)
+            flashfind.drop_com(it)
+        }
+    }
+    flashfind.drop_com(d)
+    out
+}
+
+test "guid byte order" {
+    let g = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
+    assert g[0] == 0x1e && g[3] == 0x43 && g[4] == 0x18 && g[8] == 0xbc && g[15] == 0xfe
+}
+
+test "noise is left out of the application list" {
+    assert !worth_showing("Uninstall Foo", "foo")
+    assert !worth_showing("Foo Website", "https://foo.example")
+    assert worth_showing("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")
+}

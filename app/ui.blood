@@ -1,0 +1,913 @@
+/// What the window knows, and the launcher's behavior. Requests to the workers are queued in `asks`,
+/// `errands` and `chores`; the message loop sends them on.
+namespace flashfind.ui
+
+pub const WIDTH: f32 = 760.0
+pub const HEAD_H: f32 = 66.0
+/// The search field and the results are two panels with this much air between them.
+pub const GAP: f32 = 10.0
+/// The filters above the results.
+pub const BAR_H: f32 = 46.0
+/// The message shown while this PC is read for the first time.
+pub const HELLO_H: f32 = 62.0
+pub const PREVIEW_W: f32 = 246.0
+/// Where the typed text starts.
+pub const TEXT_X: f32 = 66.0
+const PAD_H: f32 = 8.0
+const LEAST: f32 = 300.0
+
+/// The filters: what they are called and the query word behind them.
+pub const FILTERS: [(str, str); 6] = [("All", ""), ("Apps", "app"), ("Folders", "folder"), ("Documents", "document"), ("Pictures", "image"), ("Video", "video")]
+const TIMER_ANIM: u64 = 1
+const TIMER_CARET: u64 = 2
+const TIMER_IDLE: u64 = 3
+const TIMER_NOTE: u64 = 4
+const TIMER_LIVE: u64 = 5
+const TIMER_SCAN: u64 = 6
+const HOTKEY: i32 = 1
+
+@derive(Copy)
+pub enum Deed { Open, Reveal, Copy, Admin }
+
+/// What clicking somewhere does.
+pub enum Act {
+    None
+    Row(u64)
+    /// Something to do with the selected result.
+    Do(Deed)
+    Filter(u64)
+    Settings
+    Drag
+    Close
+    Page(u64)
+    Set { key: str, value: str }
+    Provider(u64)
+    DropRoot(u64)
+    AddRoot
+    DropRule(u64)
+    RuleField
+    Record
+    Rebuild
+    FastRead
+    Forget
+    OpenData
+    Reset
+    Quit
+}
+
+pub struct Zone { pub r: flashfind.RectF, pub act: Act }
+
+@derive(Copy)
+pub struct Picture { pub bmp: u64, pub w: f32, pub h: f32 }
+
+pub struct Ui {
+    pub hwnd: u64
+    pub prefs_hwnd: u64
+    pub fonts: flashfind.gfx.Fonts
+    pub face: Option<flashfind.gfx.Surface>
+    pub sheet: Option<flashfind.gfx.Surface>
+    pub set: engine.settings.Settings
+    pub pal: flashfind.theme.Palette
+    pub field: flashfind.field.Field
+    pub items: Vec<engine.provide.Item>
+    pub sel: u64
+    pub top: u64
+    /// True once the shown items answer the current text.
+    pub settled: bool
+    pub icons: Map<str, Picture>
+    pub asked: Set<str>
+    pub pic: Picture
+    pub pic_text: str
+    pub pic_for: str
+    pub status: flashfind.work.Status
+    pub note: str
+    /// The command waiting for a second Enter.
+    pub confirm: str
+    pub zones: Vec<Zone>
+    pub hover: u64
+    pub scroll_x: f32
+    pub x: i32
+    pub y: i32
+    pub shown: bool
+    pub closing: bool
+    pub since: u64
+    pub caret_on: bool
+    pub high: u32
+    pub hotkey_ok: bool
+    pub tray_on: bool
+    pub icon: u64
+    // settings window
+    pub open_prefs: bool
+    pub page: u64
+    pub prefs_zones: Vec<Zone>
+    pub focus: u64
+    pub prefs_hover: u64
+    pub first_roots: Vec<str>
+    /// Unix seconds and the zone offset, for dates.
+    pub clock: u64
+    pub zone: i64
+    pub show_focus: bool
+    pub page_scroll: f32
+    pub page_height: f32
+    pub recording: bool
+    pub rule: flashfind.field.Field
+    pub rule_focus: bool
+    pub px: i32
+    pub py: i32
+    pub data_dir: str
+    /// The user's own folder, shown as "~".
+    pub home: str
+    /// Entries read so far while indexing.
+    pub reading: u64
+    /// True until this PC has been read once.
+    pub first: bool
+    /// An elevated scan is reading the drives; the ordinary read has stopped for it.
+    pub scanning: bool
+    /// The last scan asked for has reported back.
+    pub scan_over: bool
+    /// What a screen reader was last told.
+    pub spoken: str
+    pub exe: str
+    // outgoing
+    pub text_changed: bool
+    pub asks: Vec<flashfind.work.Ask>
+    pub errands: Vec<flashfind.work.Errand>
+    pub chores: Vec<flashfind.work.Chore>
+    pub quitting: bool
+}
+
+pub fn Ui.new(fonts: flashfind.gfx.Fonts, set: engine.settings.Settings, data_dir: str, exe: str) -> Ui {
+    Ui {
+        hwnd: 0, prefs_hwnd: 0, fonts, face: .None, sheet: .None, pal: flashfind.theme.palette(true, "amber", 0), set: set.clone(),
+        field: flashfind.field.Field.new(), items: [], sel: 0, top: 0, settled: false, icons: Map.new(), asked: Set.new(),
+        pic: Picture { bmp: 0, w: 0.0, h: 0.0 }, pic_text: "", pic_for: "", status: flashfind.work.Inbox.new().status, note: "", confirm: "",
+        zones: [], hover: std.u64.MAX, scroll_x: 0.0, x: 0, y: 0, shown: false, closing: false, since: 0, caret_on: true, high: 0,
+        hotkey_ok: true, tray_on: false, icon: 0, open_prefs: false, page: 0, prefs_zones: [], focus: 0, prefs_hover: std.u64.MAX, first_roots: [], clock: 0, zone: 0, show_focus: false, page_scroll: 0.0,
+        page_height: 0.0, recording: false, rule: flashfind.field.Field.new(), rule_focus: false, px: 0, py: 0, data_dir: data_dir.clone(), home: "", reading: 0, first: false, scanning: false, scan_over: true, spoken: "",
+        exe: exe.clone(), text_changed: false, asks: [], errands: [], chores: [], quitting: false,
+    }
+}
+
+pub fn row_height(set: engine.settings.Settings) -> f32 { if set.compact { 36.0 } else { 44.0 } }
+
+/// The selected result is a card with room for its actions.
+pub fn card_height(set: engine.settings.Settings) -> f32 { if set.compact { 58.0 } else { 108.0 } }
+
+fn list_height(set: engine.settings.Settings, rows: u64) -> f32 { (std.num.max(rows, 1) - 1).to_f32() * row_height(set) + card_height(set) + PAD_H }
+
+/// True for items the preview pane has something to show about.
+pub fn previews(it: engine.provide.Item) -> bool { it.kind == .App || it.kind == .File || it.kind == .Folder }
+
+/// Rows on screen right now.
+pub fn Ui.rows(u: Ui) -> u64 { std.num.min(u.items.len(), u.set.rows) }
+
+/// True while the first-start message is up.
+pub fn Ui.greets(u: Ui) -> bool { u.first && u.status.indexing && u.field.text.trim().len() == 0 }
+
+/// The panel's height for what it shows.
+pub fn Ui.height(u: Ui) -> f32 {
+    let hello: f32 = if u.greets() { HELLO_H } else { 0.0 }
+    if u.items.len() > 0 {
+        let rows = list_height(u.set, u.rows())
+        // The preview needs room even beside a single result. Judged over all items, so moving the
+        // selection never resizes the panel.
+        if u.set.preview && u.items.any({ it => previews(it) }) { rows = std.num.max(rows, LEAST) }
+        return HEAD_H + GAP + BAR_H + hello + rows
+    }
+    if u.field.text.trim().len() > 0 && u.settled { return HEAD_H + GAP + BAR_H + 84.0 }
+    if u.note.len() > 0 || u.status.indexing { return HEAD_H + GAP + BAR_H + hello }
+    HEAD_H
+}
+
+/// Reads the theme and accent from Windows and rebuilds the palette.
+pub fn Ui.restyle(mut u: Ui) needs { flashfind.Shell } {
+    let light = reg_u32("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", 0) != 0
+    let dark = match u.set.theme { "dark" => true, "light" => false, _ => !light }
+    // Stored as 0xAABBGGRR.
+    let a = reg_u32("Software\\Microsoft\\Windows\\DWM", "AccentColor", 0xFF48A9E9)
+    let rgb = ((a & 255) << 16) | (a & 0xFF00) | ((a >> 16) & 255)
+    u.pal = flashfind.theme.palette(dark, u.set.accent, rgb)
+}
+
+const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+
+fn reg_u32(key: str, name: str, other: u32) -> u32 needs { flashfind.Shell } {
+    let v: u32 = 0
+    let n: u32 = 4
+    if flashfind.Shell.reg_get(HKCU, winfs.wide(key), winfs.wide(name), 0x18, 0, mut v, mut n) == 0 { v } else { other }
+}
+
+/// Adds or removes the "start with Windows" entry.
+pub fn Ui.set_autostart(u: Ui) needs { flashfind.Shell } {
+    if flashfind.shell.boxed() {
+        // Windows keeps this switch for packaged programs.
+        let _ = flashfind.shell.run("ms-settings:startupapps", "", 1)
+        return
+    }
+    let key = winfs.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    let name = winfs.wide("FlashFind")
+    if u.set.autostart {
+        let v = winfs.wide("\"${u.exe}\" --hidden")
+        let _ = flashfind.Shell.reg_set(HKCU, key, name, 1, v, (v.len() * 2).to_u32())
+    } else {
+        let _ = flashfind.Shell.reg_delete(HKCU, key, name)
+    }
+}
+
+pub fn Ui.bind_hotkey(mut u: Ui) needs { flashfind.User } {
+    let _ = flashfind.User.unhotkey(u.hwnd, HOTKEY)
+    // NOREPEAT keeps a held key from flickering the window.
+    u.hotkey_ok = flashfind.User.hotkey(u.hwnd, HOTKEY, u.set.hotkey_mods | 0x4000, u.set.hotkey_key) != 0
+}
+
+/// "Alt + Space" for a stored shortcut.
+pub fn hotkey_name(mods: u32, key: u32) -> str needs { flashfind.User } {
+    let s = ""
+    if mods & 2 != 0 { s.push("Ctrl + ") }
+    if mods & 1 != 0 { s.push("Alt + ") }
+    if mods & 4 != 0 { s.push("Shift + ") }
+    if mods & 8 != 0 { s.push("Win + ") }
+    if key == 0x20 {
+        s.push("Space")
+        return s
+    }
+    let buf: Vec<u16> = Vec.filled(64, 0)
+    let code = flashfind.User.map_key(key, 0)
+    let extended: u32 = if key >= 0x21 && key <= 0x2E { 0x100_0000 } else { 0 }
+    let n = flashfind.User.key_name(((code << 16) | extended).to_i32(), mut buf, 64)
+    let name: Vec<u8> = []
+    if n > 0 { engine.text.push_utf16(mut name, buf.view_of()[0..n.to_u64()]) }
+    s.push(if n > 0 { std.text.from_utf8_lossy(name) } else { "key ${key}" })
+    s
+}
+
+pub fn Ui.tray(mut u: Ui) needs { flashfind.User, flashfind.Shell } {
+    if u.set.tray == u.tray_on { return }
+    let d = tray_data(u.hwnd, u.icon, "FlashFind")
+    if u.set.tray { u.tray_on = flashfind.User.tray(0, d) != 0 } else {
+        let _ = flashfind.User.tray(2, d)
+        u.tray_on = false
+    }
+}
+
+fn tray_data(hwnd: u64, icon: u64, tip: str) -> flashfind.TrayData {
+    let d = flashfind.TrayData {
+        size: 976, pad0: 0, hwnd, id: 1, flags: 7, message: flashfind.WM_TRAY, pad1: 0, icon, tip: [0; 128], state: 0, state_mask: 0,
+        info: [0; 256], version: 0, title: [0; 64], info_flags: 0, guid: [0; 16], balloon: 0,
+    }
+    let t = std.utf16.utf8_to_utf16(tip)
+    for i in 0..std.num.min(t.len(), 127) { d.tip[i] = t[i] }
+    d
+}
+
+/// Tells the user from the notification area, used when the shortcut cannot be taken.
+pub fn Ui.balloon(u: Ui, title: str, text: str) needs { flashfind.User } {
+    if !u.tray_on { return }
+    let d = tray_data(u.hwnd, u.icon, "FlashFind")
+    d.flags = 0x17
+    d.info_flags = 1
+    let t = std.utf16.utf8_to_utf16(title)
+    for i in 0..std.num.min(t.len(), 63) { d.title[i] = t[i] }
+    let b = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(b.len(), 255) { d.info[i] = b[i] }
+    let _ = flashfind.User.tray(1, d)
+}
+
+fn animates(u: Ui) -> bool needs { flashfind.User } {
+    if !u.set.animate { return false }
+    let on: i32 = 1
+    // SPI_GETCLIENTAREAANIMATION: off when the user asked Windows for less motion.
+    let _ = flashfind.User.animations(0x1042, 0, mut on, 0)
+    on != 0
+}
+
+/// Makes the launcher's pixels for a monitor scale. Icons are dropped: they were made for another size.
+pub fn Ui.fit(mut u: Ui, scale: f32) needs { std.Unsafe, flashfind.Com, flashfind.Draw, flashfind.Shell } {
+    let h = HEAD_H + GAP + BAR_H + std.num.max(list_height(u.set, u.set.rows), LEAST) + flashfind.gfx.MARGIN * 2.0 + 8.0
+    u.drop_icons()
+    if u.face is .Some(old) { old.close() }
+    u.face = .Some(flashfind.gfx.Surface.open(u.fonts, u.hwnd, WIDTH + flashfind.gfx.MARGIN * 2.0, h, scale, u.pal.shadow))
+}
+
+pub fn Ui.drop_icons(mut u: Ui) needs { std.Unsafe, flashfind.Com } {
+    for p in u.icons.values_view() { flashfind.drop_com(p.bmp) }
+    u.icons.clear()
+    u.asked = Set.new()
+    flashfind.drop_com(u.pic.bmp)
+    u.pic = Picture { bmp: 0, w: 0.0, h: 0.0 }
+    u.pic_for = ""
+}
+
+pub fn monitor_at(x: i32, y: i32) -> (flashfind.Rect, f32) needs { flashfind.User } {
+    let m = flashfind.User.monitor(x.to_u32().to_u64() | (y.to_u32().to_u64() << 32), 2)
+    let zero = flashfind.Rect { l: 0, t: 0, r: 1280, b: 720 }
+    let i = flashfind.MonitorInfo { size: 40, full: zero, work: zero, flags: 0 }
+    let _ = flashfind.User.monitor_info(m, mut i)
+    let dx: u32 = 96
+    let dy: u32 = 96
+    let _ = flashfind.User.monitor_dpi(m, 0, mut dx, mut dy)
+    (i.work, dx.to_f32() / 96.0)
+}
+
+/// Shows the launcher on the monitor with the pointer.
+pub fn Ui.summon(mut u: Ui) needs { std.Unsafe, flashfind.Com, flashfind.Draw, flashfind.Shell, flashfind.User } {
+    let p = flashfind.Pt { x: 0, y: 0 }
+    let _ = flashfind.User.cursor_pos(mut p)
+    let (work, scale) = monitor_at(p.x, p.y)
+    let old = if u.face is .Some(f) { f.scale } else { 0.0 }
+    if old != scale { u.fit(scale) }
+    let m = (flashfind.gfx.MARGIN * scale).to_i32()
+    let w = (WIDTH * scale).to_i32()
+    let h = (HEAD_H * scale).to_i32()
+    u.x = work.l + (work.r - work.l - w) * u.set.pos_x.to_i32() / 1000 - m
+    u.y = work.t + (work.b - work.t - h) * u.set.pos_y.to_i32() / 1000 - m
+    u.shown = true
+    u.closing = false
+    u.caret_on = true
+    u.confirm = ""
+    u.since = std.perf.now_ns()
+    u.paint()
+    let _ = flashfind.User.show(u.hwnd, 5)
+    let _ = flashfind.User.foreground(u.hwnd)
+    let _ = flashfind.User.focus(u.hwnd)
+    let _ = flashfind.User.untimer(u.hwnd, TIMER_IDLE)
+    let _ = flashfind.User.timer(u.hwnd, TIMER_LIVE, 3000, 0)
+    if animates(u) { let _ = flashfind.User.timer(u.hwnd, TIMER_ANIM, 10, 0) } else { u.since = 0 }
+    let blink = flashfind.User.blink_ms()
+    if blink > 0 && blink < 5000 { let _ = flashfind.User.timer(u.hwnd, TIMER_CARET, blink, 0) }
+    u.place()
+}
+
+/// Starts closing. The text is cleared once the window is gone.
+pub fn Ui.dismiss(mut u: Ui) needs { flashfind.User } {
+    if !u.shown || u.closing { return }
+    u.closing = true
+    u.since = std.perf.now_ns()
+    let _ = flashfind.User.untimer(u.hwnd, TIMER_CARET)
+    let _ = flashfind.User.untimer(u.hwnd, TIMER_LIVE)
+    if animates(u) { let _ = flashfind.User.timer(u.hwnd, TIMER_ANIM, 10, 0) } else { u.vanish() }
+}
+
+fn Ui.vanish(mut u: Ui) needs { flashfind.User } {
+    u.shown = false
+    u.closing = false
+    let _ = flashfind.User.untimer(u.hwnd, TIMER_ANIM)
+    let _ = flashfind.User.show(u.hwnd, 0)
+    u.field = flashfind.field.Field.new()
+    u.confirm = ""
+    u.note = ""
+    u.scroll_x = 0.0
+    // Ask now, so the recent items are ready before the next press of the shortcut.
+    u.text_changed = true
+    let _ = flashfind.User.timer(u.hwnd, TIMER_IDLE, 1500, 0)
+}
+
+/// Puts the drawn frame on screen at the animation's current step. Opening rises 8 units.
+fn Ui.place(mut u: Ui) needs { flashfind.User } {
+    let .Some(s) = u.face else { return }
+    let t = if u.since == 0 { 1.0 } else { ((std.perf.now_ns() - u.since) / 1000).to_f32() / (if u.closing { 70_000.0 } else { 120_000.0 }) }
+    let k = std.num.min(t, 1.0)
+    if u.closing {
+        if k >= 1.0 { u.vanish() } else { s.present(u.x, u.y, 1.0 - k) }
+        return
+    }
+    let e = 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k)
+    s.present(u.x, u.y - ((1.0 - e) * 8.0 * s.scale).to_i32(), std.num.max(e, 0.05))
+    if k >= 1.0 { let _ = flashfind.User.untimer(u.hwnd, TIMER_ANIM) }
+}
+
+pub fn Ui.timer(mut u: Ui, id: u64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    if id == TIMER_ANIM { u.place() }
+    if id == TIMER_CARET && u.shown {
+        u.caret_on = !u.caret_on
+        if u.status.indexing && u.caret_on && u.sel == 0 && u.field.text.len() > 0 && u.settled { u.text_changed = true }
+        u.refresh()
+    }
+    // Files that appear while the window is open show up without closing it.
+    if id == TIMER_LIVE && u.shown && !u.closing && !u.status.indexing { u.chores.push(.Live) }
+    if id == TIMER_SCAN && u.scanning {
+        // The scan never answered, so it was ended from outside. Read the ordinary way after all.
+        u.scan_ended(false)
+        u.refresh()
+    }
+    if id == TIMER_NOTE {
+        let _ = flashfind.User.untimer(u.hwnd, TIMER_NOTE)
+        u.note = ""
+        u.refresh()
+    }
+    if id == TIMER_IDLE {
+        let _ = flashfind.User.untimer(u.hwnd, TIMER_IDLE)
+        if u.icons.len() > 96 { u.drop_icons() }
+        // Hands unused pages back to Windows; they return on the next open.
+        if u.set.trim && !u.open_prefs { let _ = flashfind.Shell.trim_memory(-1, -1, -1) }
+    }
+}
+
+/// Asks for the elevated scan. The ordinary read carries on until it has really begun.
+pub fn Ui.scan(mut u: Ui) {
+    u.scan_over = false
+    u.errands.push(.Scan { exe: u.exe.clone(), dir: u.data_dir.clone() })
+}
+
+/// The scan has begun. A quick failure may report before this does; then there is nothing to wait for.
+/// Answers whether the ordinary read should stop.
+pub fn Ui.scan_began(mut u: Ui) -> bool needs { flashfind.User } {
+    if u.scan_over { return false }
+    u.scanning = true
+    u.status.indexing = true
+    let _ = flashfind.User.timer(u.hwnd, TIMER_SCAN, 600_000, 0)
+    true
+}
+
+pub fn Ui.scan_ended(mut u: Ui, ok: bool) needs { flashfind.User } {
+    let _ = flashfind.User.untimer(u.hwnd, TIMER_SCAN)
+    let waited = u.scanning
+    u.scan_over = true
+    u.scanning = false
+    if !ok { u.say("The fast read did not work here. Reading carries on the normal way") }
+    if ok || waited { u.chores.push(.Start { settings: u.set.clone() }) }
+}
+
+/// Tells screen readers what is selected: the window's name carries it, and Windows is told that the
+/// name changed.
+fn Ui.speak(mut u: Ui) needs { flashfind.User } {
+    let text = if u.confirm.len() > 0 { "Press Enter again to confirm" } else if u.sel < u.items.len() {
+        let it = u.items[u.sel]
+        "${it.title}, ${it.sub}, ${u.sel + 1} of ${u.items.len()}"
+    } else if u.field.text.trim().len() > 0 && u.settled { "Nothing found" } else { "FlashFind search" }
+    if text == u.spoken { return }
+    let _ = flashfind.User.set_title(u.hwnd, winfs.wide_raw(text))
+    // NAMECHANGE on the window's client area, which holds the keyboard focus.
+    flashfind.User.tell(0x800C, u.hwnd, -4, 0)
+    u.spoken = text.clone()
+}
+
+pub fn Ui.refresh(mut u: Ui) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    if u.shown {
+        u.paint()
+        u.place()
+        if !u.closing { u.speak() }
+    }
+    if u.open_prefs { u.paint_prefs() }
+}
+
+pub fn Ui.say(mut u: Ui, text: str) needs { flashfind.User } {
+    u.note = text.clone()
+    let _ = flashfind.User.timer(u.hwnd, TIMER_NOTE, 3500, 0)
+}
+
+/// Takes in what the workers left. `current` is the newest query's number.
+pub fn Ui.absorb(mut u: Ui, move got: flashfind.work.Inbox, current: u64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let was = u.status
+    u.status = got.status
+    if u.scanning { u.status.indexing = true }
+    if u.first && was.indexing && !u.status.indexing && u.status.records > 0 {
+        u.first = false
+        let word = "All set. ${engine.human.count(u.status.records)} files and folders are ready to search"
+        if u.shown { u.say(word) } else { u.balloon("FlashFind is ready", word) }
+    }
+    // More has been read since the shown results were found.
+    let grew = was.version != u.status.version || was.indexing != u.status.indexing
+    if grew && u.sel == 0 && u.settled { u.text_changed = true }
+    let flashfind.work.Inbox { items, ticket, icons, preview, picked, note, .. } = move got
+    if note.len() > 0 { u.say(note) }
+    if move items is .Some(list) {
+        if ticket == current {
+            u.items = move list
+            u.sel = 0
+            u.top = 0
+            u.settled = true
+            u.confirm = ""
+        }
+    }
+    if u.face is .Some(s) {
+        for p in icons {
+            if p.1 is .Some(img) {
+                let bmp = s.bitmap(img.data, img.w, img.h)
+                if bmp != 0 { let _ = u.icons.put(p.0.clone(), Picture { bmp, w: img.w.to_f32(), h: img.h.to_f32() }) }
+            }
+        }
+        if preview is .Some(p) {
+            if p.target == u.pic_for {
+                flashfind.drop_com(u.pic.bmp)
+                u.pic = Picture { bmp: 0, w: 0.0, h: 0.0 }
+                u.pic_text = p.text.clone()
+                if p.image is .Some(img) { u.pic = Picture { bmp: s.bitmap(img.data, img.w, img.h), w: img.w.to_f32(), h: img.h.to_f32() } }
+            }
+        }
+    }
+    if picked.len() > 0 && !u.set.roots.contains(picked) {
+        u.set.roots.push(picked.clone())
+        u.save(true)
+    }
+    u.refresh()
+}
+
+/// Sends the settings to be saved; `reindex` also restarts the indexer with them.
+pub fn Ui.save(mut u: Ui, reindex: bool) {
+    u.asks.push(.Config { settings: u.set.clone(), save: true })
+    if reindex { u.chores.push(.Start { settings: u.set.clone() }) }
+    u.text_changed = true
+}
+
+/// The cache key of an item's icon: one per extension, except files that carry their own.
+pub fn icon_key(it: engine.provide.Item) -> str {
+    match it.kind {
+        .Folder => "folder"
+        .File => {
+            let e = std.text.from_utf8_lossy(engine.text.fold_bytes(engine.text.ext_of(it.title)))
+            if e == "exe" || e == "lnk" || e == "ico" || e == "url" || e == "cur" { it.target.clone() } else { ".${e}" }
+        }
+        _ => it.target.clone()
+    }
+}
+
+pub fn Ui.want_icon(mut u: Ui, it: engine.provide.Item, px: u32) {
+    let key = icon_key(it)
+    if u.asked.contains(key) { return }
+    u.asked.insert(key.clone())
+    u.errands.push(.Icon { key: move key, target: it.target.clone(), px })
+}
+
+pub fn Ui.want_preview(mut u: Ui, px: u32) {
+    if u.sel >= u.items.len() { return }
+    let it = u.items[u.sel].clone()
+    if it.target == u.pic_for || it.glyph != 0 { return }
+    u.pic_for = it.target.clone()
+    u.pic_text = ""
+    u.errands.push(.Preview { target: it.target.clone(), px, kind: it.kind })
+}
+
+fn Ui.choose(mut u: Ui, i: u64) {
+    if u.items.len() == 0 { return }
+    u.sel = std.num.min(i, u.items.len() - 1)
+    u.confirm = ""
+    if u.sel < u.top { u.top = u.sel }
+    if u.sel >= u.top + u.set.rows { u.top = u.sel + 1 - u.set.rows }
+}
+
+fn Ui.copy_path(mut u: Ui) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    if u.sel >= u.items.len() { return }
+    copy_text(u.hwnd, u.items[u.sel].target)
+    u.say("Copied")
+    u.refresh()
+}
+
+/// Which filter the text asks for.
+pub fn filter_of(text: str) -> u64 {
+    for w in text.split(" ") {
+        for i in 1..FILTERS.len() { if w == "kind:${FILTERS[i].1}" { return i } }
+    }
+    0
+}
+
+/// `text` with its filter replaced by filter `i`.
+fn with_filter(text: str, i: u64) -> str {
+    let out = if i == 0 { "" } else { "kind:${FILTERS[i].1} " }
+    let rest = ""
+    for w in text.split(" ") {
+        if w.len() == 0 || w.starts_with("kind:") { continue }
+        if rest.len() > 0 { rest.push(" ") }
+        rest.push(w)
+    }
+    out.push(rest)
+    out
+}
+
+fn Ui.filter(mut u: Ui, i: u64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let next = with_filter(u.field.text, i)
+    u.field = flashfind.field.Field.new()
+    u.field.insert(next)
+    u.scroll_x = 0.0
+    u.edited()
+    u.refresh()
+}
+
+fn Ui.edited(mut u: Ui) {
+    u.text_changed = true
+    u.settled = false
+    u.caret_on = true
+    u.confirm = ""
+}
+
+fn held(vk: i32) -> bool needs { flashfind.User } { flashfind.User.key_state(vk) < 0 }
+
+/// Runs the selected item. `alt_way` shows files in their folder; `admin` elevates applications.
+pub fn Ui.launch(mut u: Ui, alt_way: bool, admin: bool) needs { flashfind.User, flashfind.Shell, std.Unsafe, flashfind.Com, flashfind.Draw } {
+    if u.sel >= u.items.len() { return }
+    let it = u.items[u.sel].clone()
+    match it.kind {
+        .Answer => {
+            copy_text(u.hwnd, it.target)
+            u.dismiss()
+            return
+        }
+        .Command => {
+            if engine.provide.needs_confirm(it.target) && u.confirm != it.target {
+                u.confirm = it.target.clone()
+                u.refresh()
+                return
+            }
+            match it.target {
+                "settings" => { u.show_prefs(0) }
+                "rebuild" => { u.chores.push(.Rebuild) }
+                "quit" => { u.quitting = true }
+                "fast-index" => { u.scan() }
+                _ => { u.errands.push(.Command { name: it.target.clone() }) }
+            }
+        }
+        _ => {
+            let on_disk = it.kind == .File || it.kind == .Folder
+            if alt_way && on_disk { u.errands.push(.Reveal { target: it.target.clone() }) } else {
+                u.errands.push(.Open { target: it.target.clone(), admin: admin && it.kind == .App })
+            }
+        }
+    }
+    if it.kind != .Web && it.target != "fast-index" { u.asks.push(.Used { target: it.target.clone(), title: it.title.clone(), kind: it.kind.code() }) }
+    u.dismiss()
+}
+
+pub fn copy_text(hwnd: u64, text: str) needs { flashfind.User, flashfind.Shell } {
+    if flashfind.User.open_clipboard(hwnd) == 0 { return }
+    let _ = flashfind.User.empty_clipboard()
+    let w = winfs.wide_raw(text)
+    let h = flashfind.Shell.alloc(2, w.len() * 2)
+    if h != 0 {
+        let _ = flashfind.Shell.copy_in(flashfind.Shell.lock(h), w)
+        let _ = flashfind.Shell.unlock(h)
+        // The clipboard owns the memory from here on.
+        let _ = flashfind.User.set_clipboard(13, h)
+    }
+    let _ = flashfind.User.close_clipboard()
+}
+
+pub fn paste_text(hwnd: u64) -> str needs { flashfind.User, flashfind.Shell } {
+    if flashfind.User.open_clipboard(hwnd) == 0 { return "" }
+    let h = flashfind.User.get_clipboard(13)
+    let s = if h == 0 { "" } else { flashfind.read_wide(flashfind.Shell.lock(h)) }
+    if h != 0 { let _ = flashfind.Shell.unlock(h) }
+    let _ = flashfind.User.close_clipboard()
+    s
+}
+
+/// Editing keys shared by the search field and the settings field. True when the key was one.
+pub fn edit_key(mut f: flashfind.field.Field, vk: u64, hwnd: u64, mut changed: bool) -> bool needs { flashfind.User, flashfind.Shell } {
+    let ctrl = held(0x11)
+    let shift = held(0x10)
+    match vk {
+        0x08 => {
+            f.backspace(ctrl)
+            changed = true
+        }
+        0x2E => {
+            f.delete(ctrl)
+            changed = true
+        }
+        0x25 => f.left(ctrl, shift)
+        0x27 => f.right(ctrl, shift)
+        0x24 => f.go(0, shift)
+        0x23 => { f.go(f.text.len(), shift) }
+        0x41 if ctrl => f.select_all()
+        0x56 if ctrl => {
+            f.insert(paste_text(hwnd))
+            changed = true
+        }
+        0x58 if ctrl => {
+            if f.has_selection() {
+                copy_text(hwnd, f.selected())
+                f.insert("")
+                changed = true
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A key press in the launcher. True when it was used, so no character should follow from it.
+/// `again` marks the repeats of a held key: they must not run things or pass a confirmation.
+pub fn Ui.key(mut u: Ui, vk: u64, again: bool) -> bool needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    if u.closing || (again && vk == 0x0D) { return true }
+    let ctrl = held(0x11)
+    let shift = held(0x10)
+    let alt = held(0x12)
+    if alt && vk >= 0x31 && vk <= 0x39 {
+        let i = u.top + vk - 0x31
+        if i < u.items.len() {
+            u.choose(i)
+            u.launch(false, false)
+        }
+        return true
+    }
+    if ctrl && !alt && vk >= 0x31 && vk < 0x31 + FILTERS.len() {
+        u.filter(vk - 0x31)
+        return true
+    }
+    match vk {
+        0x1B => {
+            u.dismiss()
+            return true
+        }
+        0x0D => {
+            u.launch(ctrl && !shift, ctrl && shift)
+            return true
+        }
+        0x26 => u.choose(if u.sel == 0 { std.num.max(u.items.len(), 1) - 1 } else { u.sel - 1 })
+        0x28 => u.choose(if u.sel + 1 >= u.items.len() { 0 } else { u.sel + 1 })
+        0x21 => u.choose(if u.sel < u.set.rows { 0 } else { u.sel - u.set.rows })
+        0x22 => u.choose(u.sel + u.set.rows)
+        0x09 => u.choose(if shift { if u.sel == 0 { 0 } else { u.sel - 1 } } else { u.sel + 1 })
+        0xBC if ctrl => {
+            u.show_prefs(0)
+            u.dismiss()
+            return true
+        }
+        0x43 if ctrl => {
+            if u.field.has_selection() { copy_text(u.hwnd, u.field.selected()) } else { u.copy_path() }
+        }
+        _ => {
+            let changed = false
+            if !edit_key(mut u.field, vk, u.hwnd, mut changed) { return false }
+            if changed { u.edited() }
+            u.caret_on = true
+        }
+    }
+    u.refresh()
+    true
+}
+
+/// A typed UTF-16 unit; pairs arrive as two messages.
+pub fn unit_text(mut high: u32, w: u64) -> str {
+    let c = w.to_u32()
+    if c < 0x20 || c == 0x7F { return "" }
+    if c >= 0xD800 && c < 0xDC00 {
+        high = c
+        return ""
+    }
+    let units: Vec<u16> = if c >= 0xDC00 && c < 0xE000 && high != 0 { [high.to_u16(), c.to_u16()] } else { [c.to_u16()] }
+    high = 0
+    let out: Vec<u8> = []
+    engine.text.push_utf16(mut out, units)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn Ui.typed(mut u: Ui, w: u64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    if u.closing { return }
+    let s = unit_text(mut u.high, w)
+    if s.len() == 0 { return }
+    u.field.insert(s)
+    u.edited()
+    u.refresh()
+}
+
+fn at(zones: Vec<Zone>, x: f32, y: f32) -> u64 {
+    let hit = std.u64.MAX
+    for i in 0..zones.len() {
+        let r = zones[i].r
+        if x >= r.l && x < r.r && y >= r.t && y < r.b { hit = i }
+    }
+    hit
+}
+
+/// Pointer position packed in a mouse message, in units.
+pub fn pointer(l: i64, scale: f32) -> (f32, f32) {
+    ((l & 0xFFFF).to_i16().to_f32() / scale, ((l >> 16) & 0xFFFF).to_i16().to_f32() / scale)
+}
+
+pub fn Ui.moved(mut u: Ui, l: i64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let .Some(s) = u.face else { return }
+    let p = pointer(l, s.scale)
+    let h = at(u.zones, p.0, p.1)
+    if h != u.hover {
+        u.hover = h
+        u.refresh()
+    }
+}
+
+pub fn Ui.pressed(mut u: Ui, l: i64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let .Some(s) = u.face else { return }
+    let p = pointer(l, s.scale)
+    let h = at(u.zones, p.0, p.1)
+    if h == std.u64.MAX { return }
+    match u.zones[h].act {
+        .Row(i) => {
+            u.choose(i)
+            u.launch(false, false)
+        }
+        .Do(d) => {
+            match d {
+                .Open => u.launch(false, false)
+                .Reveal => u.launch(true, false)
+                .Admin => u.launch(false, true)
+                .Copy => u.copy_path()
+            }
+        }
+        .Filter(i) => u.filter(i)
+        .Settings => {
+            u.show_prefs(0)
+            u.dismiss()
+        }
+        .Drag => {
+            let text_x = flashfind.gfx.MARGIN + TEXT_X
+            let inside = p.0 - text_x + u.scroll_x
+            // On the text the click places the caret; anywhere else in the header it moves the window.
+            if u.field.text.len() > 0 && inside >= 0.0 && inside < u.fonts.measure(u.field.text, flashfind.gfx.INPUT) + 12.0 {
+                let b = u.fonts.byte_at(u.field.text, flashfind.gfx.INPUT, inside)
+                u.field.go(b, held(0x10))
+                u.refresh()
+            } else {
+                drag(u.hwnd)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Lets Windows move the window with the pointer.
+pub fn drag(hwnd: u64) needs { flashfind.User, flashfind.Shell } {
+    let _ = flashfind.User.release_capture()
+    let _ = flashfind.Shell.post(hwnd, 0xA1, 2, 0)
+}
+
+pub fn Ui.wheel(mut u: Ui, w: u64) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let up = ((w >> 16) & 0xFFFF).to_i16() > 0
+    if u.items.len() <= u.set.rows { return }
+    let last = u.items.len() - u.set.rows
+    u.top = if up { if u.top < 2 { 0 } else { u.top - 2 } } else { std.num.min(u.top + 2, last) }
+    if u.sel < u.top { u.sel = u.top }
+    if u.sel >= u.top + u.set.rows { u.sel = u.top + u.set.rows - 1 }
+    u.refresh()
+}
+
+/// Remembers where the user dragged the launcher, relative to the monitor it is on.
+pub fn Ui.dropped(mut u: Ui) needs { flashfind.User } {
+    let .Some(s) = u.face else { return }
+    let r = flashfind.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let _ = flashfind.User.window_rect(u.hwnd, mut r)
+    if r.l == u.x && r.t == u.y { return }
+    u.x = r.l
+    u.y = r.t
+    let m = (flashfind.gfx.MARGIN * s.scale).to_i32()
+    let (work, _) = monitor_at((r.l + r.r) / 2, r.t + m)
+    u.set.pos_x = permille(r.l + m - work.l, work.r - work.l - (WIDTH * s.scale).to_i32())
+    u.set.pos_y = permille(r.t + m - work.t, work.b - work.t - (HEAD_H * s.scale).to_i32())
+    u.asks.push(.Config { settings: u.set.clone(), save: true })
+}
+
+fn permille(v: i32, all: i32) -> u64 {
+    if all <= 0 || v <= 0 { return 0 }
+    std.num.min(v.to_i64() * 1000 / all.to_i64(), 1000).to_u64()
+}
+
+/// The notification area menu.
+pub fn Ui.menu(mut u: Ui) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let m = flashfind.User.popup_menu()
+    let _ = flashfind.User.append(m, 0, 1, winfs.wide("Open FlashFind"))
+    let _ = flashfind.User.append(m, 0, 2, winfs.wide("Settings"))
+    let _ = flashfind.User.append(m, 0, 3, winfs.wide("Rebuild index"))
+    let _ = flashfind.User.append(m, 0x800, 0, winfs.wide(""))
+    let _ = flashfind.User.append(m, 0, 4, winfs.wide("Quit"))
+    let p = flashfind.Pt { x: 0, y: 0 }
+    let _ = flashfind.User.cursor_pos(mut p)
+    // Without this the menu does not close when the user clicks elsewhere.
+    let _ = flashfind.User.foreground(u.hwnd)
+    let pick = flashfind.User.track(m, 0x180, p.x, p.y, 0, u.hwnd, 0)
+    let _ = flashfind.User.destroy_menu(m)
+    match pick {
+        1 => u.summon()
+        2 => u.show_prefs(0)
+        3 => { u.chores.push(.Rebuild) }
+        4 => { u.quitting = true }
+        _ => {}
+    }
+}
+
+/// What the launcher holds, one fact per line, for the end-to-end tests.
+pub fn Ui.describe(u: Ui) -> str {
+    let s = "shown ${u.shown && !u.closing}\nsettings ${u.open_prefs}\npage ${u.page}\ntext ${u.field.text}\nsettled ${u.settled && !u.text_changed}\nselected ${u.sel}\nconfirm ${u.confirm}\nnote ${u.note}\n"
+    s.push("hotkey ${u.hotkey_ok}\nindexing ${u.status.indexing}\nfirst ${u.greets()}\nscanning ${u.scanning}\nspoken ${u.spoken}\nrecords ${u.status.records}\nreading ${u.reading}\napps ${u.status.apps}\nsearch_us ${u.status.search_us}\nindex_ms ${u.status.index_ms}\ndark ${u.pal.dark}\n")
+    for it in u.items { s.push("item ${it.kind.code()}\t${it.score}\t${it.title}\t${it.target}\n") }
+    s
+}
+
+test "icons are shared by extension unless the file has its own" {
+    let a = engine.provide.simple(.File, "a.PDF", "", "C:\\a.PDF", 0, 0)
+    let b = engine.provide.simple(.File, "b.pdf", "", "C:\\b.pdf", 0, 0)
+    let c = engine.provide.simple(.File, "x.exe", "", "C:\\x.exe", 0, 0)
+    assert icon_key(a) == icon_key(b)
+    assert icon_key(c) == "C:\\x.exe"
+}
+
+test "filters replace each other and keep the words" {
+    assert with_filter("tax 2026", 3) == "kind:document tax 2026"
+    assert with_filter("kind:document tax 2026", 4) == "kind:image tax 2026"
+    assert with_filter("kind:image tax", 0) == "tax"
+    assert filter_of("kind:folder x") == 2 && filter_of("x") == 0
+}
+
+test "surrogate pairs join up" {
+    let high: u32 = 0
+    assert unit_text(mut high, 0xD83D) == ""
+    assert unit_text(mut high, 0xDE80) == "\u{1F680}"
+    assert unit_text(mut high, 8) == ""
+}

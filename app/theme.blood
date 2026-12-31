@@ -1,0 +1,108 @@
+/// The design system. Ink and flash-yellow: panels are cool and quiet, and the selected result sits
+/// on a dark "stage" with a yellow "spark" in both themes, so the eye finds it at once.
+namespace flashfind.theme
+
+@derive(Copy)
+pub struct Palette {
+    pub dark: bool
+    pub panel: flashfind.ColorF
+    pub raised: flashfind.ColorF
+    pub text: flashfind.ColorF
+    pub soft: flashfind.ColorF
+    pub faint: flashfind.ColorF
+    pub line: flashfind.ColorF
+    pub select: flashfind.ColorF
+    pub hover: flashfind.ColorF
+    pub accent: flashfind.ColorF
+    pub on_accent: flashfind.ColorF
+    pub danger: flashfind.ColorF
+    /// The card of the selected result, and the colors used on it.
+    pub stage: flashfind.ColorF
+    pub on_stage: flashfind.ColorF
+    pub stage_soft: flashfind.ColorF
+    pub spark: flashfind.ColorF
+    pub on_spark: flashfind.ColorF
+    pub alarm: flashfind.ColorF
+    pub shadow: f32
+}
+
+fn channel(v: u32) -> f32 { (v & 255).to_f32() / 255.0 }
+
+/// 0xRRGGBB with an alpha of 0 to 1.
+pub fn rgb(hex: u32, a: f32) -> flashfind.ColorF {
+    flashfind.ColorF { r: channel(hex >> 16), g: channel(hex >> 8), b: channel(hex), a }
+}
+
+pub fn fade(c: flashfind.ColorF, k: f32) -> flashfind.ColorF { flashfind.ColorF { a: c.a * k, ..c } }
+
+const YELLOW: u32 = 0xFFD43B
+const INK: u32 = 0x171B26
+
+/// Ink or white, whichever reads better on `c`.
+fn over(c: flashfind.ColorF) -> flashfind.ColorF { if luminance(c) > 0.18 { rgb(INK, 1.0) } else { rgb(0xFFFFFF, 1.0) } }
+
+fn accent(name: str, dark: bool, system: u32) -> u32 {
+    match name {
+        "moss" => if dark { 0x9DBF7A } else { 0x4F7A2C },
+        "sky" => if dark { 0x7FB4E6 } else { 0x24689E },
+        "rose" => if dark { 0xE58F9B } else { 0xA83E50 },
+        "system" => system,
+        _ => if dark { YELLOW } else { INK },
+    }
+}
+
+/// `system` is the Windows accent color as 0xRRGGBB.
+pub fn palette(dark: bool, accent_name: str, system: u32) -> Palette {
+    let a = rgb(accent(accent_name, dark, system), 1.0)
+    let spark = rgb(accent(accent_name, true, system), 1.0)
+    let flash = accent(accent_name, true, system) == YELLOW
+    if dark {
+        Palette {
+            dark, panel: rgb(0x11141C, 1.0), raised: rgb(0x1B1F2A, 1.0), text: rgb(0xEEF1F8, 1.0), soft: rgb(0xA9B0C2, 1.0),
+            faint: rgb(0x828A9E, 1.0), line: rgb(0xE6ECFF, 0.09), select: rgb(0xE6ECFF, 0.10), hover: rgb(0xE6ECFF, 0.05),
+            accent: a, on_accent: over(a), danger: rgb(0xFF8A7A, 1.0), stage: rgb(0x252B3B, 1.0), on_stage: rgb(0xF7F8FC, 1.0),
+            stage_soft: rgb(0xB7BFD2, 1.0), spark, on_spark: over(spark), alarm: rgb(0xFF8A7A, 1.0), shadow: 0.55,
+        }
+    } else {
+        Palette {
+            dark, panel: rgb(0xF7F8FB, 1.0), raised: rgb(0xE9ECF3, 1.0), text: rgb(0x151923, 1.0), soft: rgb(0x525A6C, 1.0),
+            faint: rgb(0x687084, 1.0), line: rgb(0x151923, 0.10), select: rgb(0x151923, 0.08), hover: rgb(0x151923, 0.045),
+            accent: a, on_accent: if flash { spark } else { over(a) }, danger: rgb(0xB3261E, 1.0), stage: rgb(INK, 1.0), on_stage: rgb(0xF7F8FC, 1.0),
+            stage_soft: rgb(0xAEB6C9, 1.0), spark, on_spark: over(spark), alarm: rgb(0xFF8A7A, 1.0), shadow: 0.24,
+        }
+    }
+}
+
+/// WCAG contrast between two opaque colors.
+pub fn contrast(a: flashfind.ColorF, b: flashfind.ColorF) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+fn luminance(c: flashfind.ColorF) -> f64 {
+    0.2126 * linear_light(c.r) + 0.7152 * linear_light(c.g) + 0.0722 * linear_light(c.b)
+}
+
+fn linear_light(v: f32) -> f64 {
+    let x = v.to_f64()
+    if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+test "text stays readable in both themes and every accent" {
+    for dark in [true, false] {
+        for name in ["amber", "moss", "sky", "rose"] {
+            let p = palette(dark, name, 0)
+            assert contrast(p.text, p.panel) >= 7.0
+            assert contrast(p.soft, p.panel) >= 4.5
+            assert contrast(p.faint, p.panel) >= 4.0
+            assert contrast(p.accent, p.panel) >= 4.0
+            assert contrast(p.on_accent, p.accent) >= 4.5
+            assert contrast(p.on_stage, p.stage) >= 7.0
+            assert contrast(p.stage_soft, p.stage) >= 4.5
+            assert contrast(p.spark, p.stage) >= 4.5
+            assert contrast(p.on_spark, p.spark) >= 4.5
+            assert contrast(p.alarm, p.stage) >= 4.5
+        }
+    }
+}

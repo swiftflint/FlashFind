@@ -1,0 +1,147 @@
+/// The text field: UTF-8 text with a caret and a selection, moving by whole characters.
+namespace flashfind.field
+
+pub struct Field { pub text: str, pub caret: u64, pub anchor: u64 }
+
+pub fn Field.new() -> Field { Field { text: "", caret: 0, anchor: 0 } }
+
+pub fn Field.range(f: Field) -> (u64, u64) { if f.caret < f.anchor { (f.caret, f.anchor) } else { (f.anchor, f.caret) } }
+
+pub fn Field.has_selection(f: Field) -> bool { f.caret != f.anchor }
+
+pub fn Field.selected(f: Field) -> str {
+    let r = f.range()
+    f.text[r.0..r.1].clone()
+}
+
+pub fn Field.set(mut f: Field, text: str) {
+    f.text = text.clone()
+    f.caret = text.len()
+    f.anchor = f.caret
+}
+
+pub fn Field.select_all(mut f: Field) {
+    f.anchor = 0
+    f.caret = f.text.len()
+}
+
+/// Replaces the selection. Control characters are dropped, so pasted lines join up.
+pub fn Field.insert(mut f: Field, s: str) {
+    let clean: Vec<u8> = []
+    let bytes: [u8] = s
+    for b in bytes { if b >= ' ' && b != 127 { clean.push(b) } else if b == '\n' || b == '\t' { clean.push(' ') } }
+    let r = f.range()
+    let add = std.text.from_utf8_lossy(clean)
+    let head: str = f.text[..r.0].clone()
+    let tail: str = f.text[r.1..].clone()
+    if head.len() + add.len() + tail.len() > 512 { return }
+    f.text = "${head}${add}${tail}"
+    f.caret = r.0 + add.len()
+    f.anchor = f.caret
+}
+
+fn next(f: Field, at: u64) -> u64 { if at >= f.text.len() { at } else { std.text.next_grapheme_bytes(f.text, at) } }
+
+fn prev(f: Field, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme_bytes(f.text, at) } }
+
+fn word_left(f: Field, at: u64) -> u64 {
+    let b: [u8] = f.text
+    let i = at
+    while i > 0 && b[i - 1] == ' ' { i -= 1 }
+    while i > 0 && b[i - 1] != ' ' { i -= 1 }
+    i
+}
+
+fn word_right(f: Field, at: u64) -> u64 {
+    let b: [u8] = f.text
+    let i = at
+    while i < b.len() && b[i] != ' ' { i += 1 }
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    i
+}
+
+/// Moves the caret; `keep` extends the selection.
+pub fn Field.go(mut f: Field, to: u64, keep: bool) {
+    f.caret = std.num.min(to, f.text.len())
+    if !keep { f.anchor = f.caret }
+}
+
+pub fn Field.left(mut f: Field, word: bool, keep: bool) {
+    let r = f.range()
+    let to = if f.has_selection() && !keep { r.0 } else if word { word_left(f, f.caret) } else { prev(f, f.caret) }
+    f.go(to, keep)
+}
+
+pub fn Field.right(mut f: Field, word: bool, keep: bool) {
+    let r = f.range()
+    let to = if f.has_selection() && !keep { r.1 } else if word { word_right(f, f.caret) } else { next(f, f.caret) }
+    f.go(to, keep)
+}
+
+pub fn Field.backspace(mut f: Field, word: bool) {
+    if !f.has_selection() { f.anchor = if word { word_left(f, f.caret) } else { prev(f, f.caret) } }
+    f.insert("")
+}
+
+pub fn Field.delete(mut f: Field, word: bool) {
+    if !f.has_selection() { f.anchor = if word { word_right(f, f.caret) } else { next(f, f.caret) } }
+    f.insert("")
+}
+
+/// UTF-16 units before byte `at`, for DirectWrite.
+pub fn units(s: str, at: u64) -> u32 {
+    let n: u32 = 0
+    let b: [u8] = s
+    for i in 0..std.num.min(at, b.len()) {
+        if b[i] & 0xC0 != 0x80 { n += if b[i] >= 0xF0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The byte position of UTF-16 unit `u`.
+pub fn byte_at(s: str, u: u32) -> u64 {
+    let n: u32 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] & 0xC0 != 0x80 {
+            if n >= u { return i }
+            n += if b[i] >= 0xF0 { 2 } else { 1 }
+        }
+    }
+    b.len()
+}
+
+test "typing, moving and deleting whole characters" {
+    let f = Field.new()
+    f.insert("caf\u{e9} \u{1F680}")
+    assert f.caret == f.text.len()
+    f.backspace(false)
+    assert f.text == "caf\u{e9} "
+    f.left(false, false)
+    f.left(false, false)
+    f.delete(false)
+    assert f.text == "caf "
+    f.select_all()
+    f.insert("x")
+    assert f.text == "x"
+    f.insert("a\nb")
+    assert f.text == "xa b"
+}
+
+test "word movement and selection" {
+    let f = Field.new()
+    f.insert("annual report 2024")
+    f.backspace(true)
+    assert f.text == "annual report "
+    f.left(true, true)
+    assert f.selected() == "report "
+    f.right(false, false)
+    assert !f.has_selection()
+}
+
+test "utf-16 positions" {
+    let s = "a\u{e9}\u{1F680}b"
+    assert units(s, s.len()) == 5
+    assert byte_at(s, 4) == 7
+    assert byte_at(s, 9) == s.len()
+}

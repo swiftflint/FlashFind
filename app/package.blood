@@ -1,0 +1,45 @@
+/// The launcher: window, drawing, shell integration and workers.
+Package {
+    name: "flashfind"
+    version: "0.1.0"
+    entry: "flashfind.main"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "winfs", allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    windows: Windows {
+        icon: "assets/flashfind.ico"
+        product: "FlashFind"
+        description: "FlashFind"
+        company: "FlashFind"
+        copyright: "Copyright (c) 2026"
+    }
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "@indirect", "flashfind_wndproc", "AllowSetForegroundWindow", "AppendMenuW", "CloseClipboard",
+            "CoCreateInstance", "CoInitializeEx", "CoTaskMemFree", "CreateCompatibleDC", "CreateDIBSection",
+            "CreatePopupMenu", "CreateWindowExW", "D2D1CreateFactory", "DWriteCreateFactory",
+            "DefWindowProcW", "DeleteDC", "DeleteObject", "DestroyMenu", "DispatchMessageW",
+            "EmptyClipboard", "ExtractIconExW", "FindWindowW", "GetCaretBlinkTime", "GetClipboardData",
+            "GetCursorPos", "GetCurrentPackageFullName", "GetDC", "GetDIBits", "GetDpiForMonitor", "GetFileAttributesExW",
+            "GetKeyNameTextW", "GetLogicalDrives", "GetDriveTypeW", "GetKeyState", "GetMessageW", "GetModuleHandleW", "GetModuleFileNameW", "GetMonitorInfoW",
+            "GetObjectW", "GetWindowRect", "GlobalAlloc", "GlobalLock", "GlobalUnlock",
+            "ImmGetContext", "ImmReleaseContext", "ImmSetCompositionWindow", "KillTimer", "LoadCursorW",
+            "LockWorkStation", "MapVirtualKeyW", "MessageBoxW", "MonitorFromPoint", "OpenClipboard",
+            "PostMessageW", "PostQuitMessage", "RegDeleteKeyValueW", "RegDeleteTreeW", "RegGetValueW",
+            "RegSetKeyValueW", "RegisterClassExW", "RegisterHotKey", "ReleaseCapture", "ReleaseDC",
+            "SHCreateItemFromParsingName", "SHEmptyRecycleBinW", "SHGetKnownFolderPath", "SelectObject", "SetClipboardData",
+            "SetFocus", "SetForegroundWindow", "SetProcessDpiAwarenessContext", "SetProcessWorkingSetSize", "SetSuspendState",
+            "SetTimer", "SetWindowTextW", "NotifyWinEvent", "ShellExecuteW", "Shell_NotifyIconW", "ShowWindow", "SystemParametersInfoW",
+            "TrackPopupMenu", "TranslateMessage", "UnregisterHotKey", "UpdateLayeredWindow", "lstrcpyW",
+            "lstrcpynW", "lstrlenW",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "d2d1", "dwrite", "ole32", "shell32", "shcore", "advapi32", "imm32", "powrprof"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    } }
+}

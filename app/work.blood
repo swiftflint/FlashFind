@@ -1,0 +1,699 @@
+/// The background workers and what they exchange with the window.
+///
+/// Four threads besides the window: search, index, folder watch and shell. Each takes requests from
+/// its own channel and leaves answers in the shared `Inbox`, then posts `WM_WORK` to wake the window.
+/// Nothing here runs on a timer except the watcher's check for shutdown.
+namespace flashfind.work
+
+pub enum Ask {
+    Query { text: str, ticket: u64 }
+    Apps { list: Vec<engine.provide.App> }
+    Used { target: str, title: str, kind: i64 }
+    Config { settings: engine.settings.Settings, save: bool }
+    Forget
+}
+
+pub enum Errand {
+    Apps
+    Icon { key: str, target: str, px: u32 }
+    Preview { target: str, px: u32, kind: engine.provide.Kind }
+    Open { target: str, admin: bool }
+    Run { file: str, args: str, show: i32 }
+    Reveal { target: str }
+    Command { name: str }
+    /// Runs this program elevated to read the drives' file tables.
+    Scan { exe: str, dir: str }
+    Pick { owner: u64 }
+}
+
+pub enum Chore {
+    /// Load the stored index and catch up, or build a new one.
+    Start { settings: engine.settings.Settings }
+    /// These folders changed on disk.
+    Dirs { paths: Vec<str> }
+    /// The launcher opened, or notifications were lost: ask the change journal what happened.
+    Fresh
+    /// The launcher is open: take in changes, but never start a full read for them.
+    Live
+    Rebuild
+    Save
+}
+
+@derive(Copy)
+pub struct Status {
+    pub indexing: bool
+    pub roots_done: u64
+    pub roots_all: u64
+    pub records: u64
+    pub bytes: u64
+    pub apps: u64
+    pub search_us: u64
+    pub index_ms: u64
+    /// Goes up whenever the index changed, so shown results can be renewed.
+    pub version: u64
+}
+
+pub struct Preview { pub target: str, pub image: Option<flashfind.shell.Image>, pub text: str }
+
+pub struct Inbox {
+    pub items: Option<Vec<engine.provide.Item>>
+    pub ticket: u64
+    pub icons: Vec<(str, Option<flashfind.shell.Image>)>
+    pub preview: Option<Preview>
+    pub picked: str
+    pub note: str
+    pub status: Status
+}
+
+pub fn Inbox.new() -> Inbox {
+    Inbox {
+        items: .None, ticket: 0, icons: [], preview: .None, picked: "", note: "",
+        status: Status { indexing: false, roots_done: 0, roots_all: 0, records: 0, bytes: 0, apps: 0, search_us: 0, index_ms: 0, version: 0 },
+    }
+}
+
+/// Empties the inbox, leaving the status in place.
+pub fn drain(mut b: Inbox) -> Inbox {
+    let status = b.status
+    let got = std.mem.replace(mut b, Inbox.new())
+    b.status = status
+    got
+}
+
+fn wake(hwnd: Atomic<u64>) needs { flashfind.Shell } {
+    let h = hwnd.load(.Acquire)
+    if h != 0 { let _ = flashfind.Shell.post(h, flashfind.WM_WORK, 0, 0) }
+}
+
+fn now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Runs queries, one at a time, and owns the settings and history database.
+pub fn searcher(inbox: Mutex<Inbox>, index: Mutex<engine.index.Index>, latest: Atomic<u64>, hwnd: Atomic<u64>, asks: std.sync.Channel<Ask>, db: str, first: engine.settings.Settings, cores: u64) needs { flashfind.Shell, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let set = first.clone()
+    let store_edition = flashfind.shell.boxed()
+    let apps: Vec<engine.provide.App> = []
+    let usage: Vec<store.Usage> = (try store.load_usage(db, 200)).ok() ?? []
+    loop {
+        let .Some(ask) = (try asks.recv()).ok() else { break }
+        match move ask {
+            .Query { text, ticket } => {
+                // Someone has typed since: skip straight to the newest.
+                if latest.load(.Acquire) != ticket { continue }
+                let t = std.perf.now_ns()
+                let found = answer(text, ticket, index, latest, set, apps, usage, cores)
+                if store_edition { found = [it.clone() for it in found if it.target != "fast-index"] }
+                if latest.load(.Acquire) != ticket { continue }
+                let us = (std.perf.now_ns() - t) / 1000
+                inbox.with { mut b => {
+                    b.items = .Some(offer(found, text, b.status.indexing && !store_edition))
+                    b.ticket = ticket
+                    b.status.search_us = us
+                } }
+                wake(hwnd)
+            }
+            .Apps { list } => {
+                let n = list.len()
+                apps = move list
+                inbox.with { mut b => { b.status.apps = n } }
+                // A search typed before the list arrived has to be answered again.
+                bump(inbox)
+                wake(hwnd)
+            }
+            .Used { target, title, kind } => {
+                if set.history {
+                    note_if_failed((try store.record_use(db, target, title, kind, now())).is_err(), "Could not save to history", inbox)
+                    usage = (try store.load_usage(db, 200)).ok() ?? []
+                }
+            }
+            .Config { settings, save } => {
+                set = move settings
+                if save {
+                    note_if_failed((try store.save_settings(db, set.pairs())).is_err(), "Could not save settings", inbox)
+                    wake(hwnd)
+                }
+            }
+            .Forget => {
+                note_if_failed((try store.clear_usage(db)).is_err(), "Could not clear history", inbox)
+                usage = []
+            }
+        }
+    }
+}
+
+/// While the first read runs, an empty search offers the fast way first.
+fn offer(found: Vec<engine.provide.Item>, text: str, indexing: bool) -> Vec<engine.provide.Item> {
+    let out: Vec<engine.provide.Item> = []
+    if indexing && text.trim().len() == 0 { out.push(engine.provide.fast_index()) }
+    out.append_move(found.clone())
+    out
+}
+
+fn note_if_failed(failed: bool, text: str, inbox: Mutex<Inbox>) {
+    if failed { inbox.with { mut b => { b.note = text.clone() } } }
+}
+
+/// Collects the enabled providers' results for one query, best first.
+fn answer(text: str, ticket: u64, index: Mutex<engine.index.Index>, latest: Atomic<u64>, set: engine.settings.Settings, apps: Vec<engine.provide.App>, usage: Vec<store.Usage>, cores: u64) -> Vec<engine.provide.Item> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let t = now()
+    let q = engine.query.parse(text, t)
+    let out: Vec<engine.provide.Item> = []
+    if q.is_empty() {
+        if set.enabled("recent") { recent(usage, set.rows, mut out) }
+        return out
+    }
+    if set.enabled("calc") { engine.provide.calc(q, mut out) }
+    if set.enabled("apps") { engine.provide.apps(q, apps, mut out) }
+    if set.enabled("settings") { engine.provide.pages(q, mut out) }
+    if set.enabled("commands") { engine.provide.commands(q, mut out) }
+    let files = set.enabled("files")
+    let folders = set.enabled("folders")
+    if files || folders {
+        let deep = q.content.len() > 0
+        let o = engine.search.Options { limit: if deep { 4000 } else { 40 }, files, folders: folders && !deep }
+        let found: Vec<engine.provide.Item> = index.with { mut ix => collect(ix, q, o, t.to_u32(), latest, ticket, cores) }
+        if deep { keep_containing(mut found, q.content, latest, ticket, cores) }
+        out.append_move(move found)
+        if !q.filtered() { remembered(q, usage, mut out) }
+    }
+    for u in usage {
+        for it in mut out {
+            if it.target == u.target { it.score += engine.provide.habit(u.count, u.last, t) }
+        }
+    }
+    if set.enabled("web") { engine.provide.web(q, set.web, mut out) }
+    engine.provide.order(mut out, 40)
+    out
+}
+
+fn collect(ix: engine.index.Index, q: engine.query.Query, o: engine.search.Options, now: u32, latest: Atomic<u64>, ticket: u64, cores: u64) -> Vec<engine.provide.Item> needs { std.tasks.Tasks } {
+    let hits = engine.search.run(ix, q, o, now, cores, latest, ticket)
+    let out: Vec<engine.provide.Item> = []
+    let clear = hits.len() > 0 && hits[0].score >= engine.score.WORD - 100
+    for h in hits {
+        let i = h.id.to_u64()
+        // Once a name really fits, scattered-letter guesses only get in the way.
+        if clear && q.terms.len() == 1 && engine.score.graded(ix.name(i), q.terms[0].bytes, false) == 0 { continue }
+        let title = std.text.from_utf8_lossy(ix.name(i))
+        let p = ix.parent[i]
+        let sub = if p == engine.index.NONE { "" } else { ix.path(p.to_u64()) }
+        let dir = ix.is_dir(i)
+        out.push(engine.provide.Item {
+            kind: if dir { .Folder } else { .File }, spans: engine.provide.mark(q, title), title: move title,
+            target: ix.path(i), sub: move sub, score: h.score, size: engine.index.unpack_size(ix.size[i]), mtime: ix.mtime[i], glyph: 0,
+        })
+    }
+    out
+}
+
+/// Files opened before that match but lie outside the index or below its best results.
+fn remembered(q: engine.query.Query, usage: Vec<store.Usage>, mut out: Vec<engine.provide.Item>) needs { std.sys.Fs } {
+    for u in usage {
+        let kind = engine.provide.Kind.from_code(u.kind)
+        if kind != .File && kind != .Folder { continue }
+        let s: i64 = 0
+        for t in q.terms {
+            let one = engine.score.graded(u.title, t.bytes, false)
+            if one == 0 {
+                s = 0
+                break
+            }
+            s += one / q.terms.len().to_i64()
+        }
+        if s == 0 || out.any({ it => it.target == u.target }) { continue }
+        if !((try std.sys.Fs.exists(u.target)).ok() ?? false) { continue }
+        out.push(engine.provide.Item { spans: engine.provide.mark(q, u.title), ..engine.provide.simple(kind, u.title, parent_of(u.target), u.target, s, 0) })
+    }
+}
+
+pub fn parent_of(path: str) -> str {
+    match (try std.text.rfind(path, "\\")).ok() { .Some(i) => path[..i].clone(), .None => "" }
+}
+
+fn recent(usage: Vec<store.Usage>, limit: u64, mut out: Vec<engine.provide.Item>) needs { std.sys.Fs } {
+    for u in usage {
+        if out.len() >= limit { break }
+        let kind = engine.provide.Kind.from_code(u.kind)
+        let on_disk = kind == .File || kind == .Folder
+        if on_disk && !((try std.sys.Fs.exists(u.target)).ok() ?? false) { continue }
+        if kind == .Answer || kind == .Web { continue }
+        let sub = match kind { .App => "Application", .Page => "Windows settings", .Command => "Command", _ => parent_of(u.target) }
+        let glyph: u32 = match kind { .Page => 0xE713, .Command => 0xE756, _ => 0 }
+        out.push(engine.provide.simple(kind, u.title, sub, u.target, 0, glyph))
+    }
+}
+
+/// Keeps files that contain `needle`, best names first, reading several at once. Stops at 40, or
+/// for a newer query.
+fn keep_containing(mut found: Vec<engine.provide.Item>, needle: str, latest: Atomic<u64>, ticket: u64, cores: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let kept: Vec<engine.provide.Item> = []
+    let at: u64 = 0
+    while at < found.len() && kept.len() < 40 && latest.load(.Relaxed) == ticket {
+        let n = std.num.min(found.len() - at, cores * 8)
+        let paths: Vec<str> = [found[at + i].target.clone() for i in 0..n]
+        let yes = std.tasks.for_n_bounded(n, cores, { i => contains(paths[i], needle, latest, ticket) })
+        for i in 0..n { if yes[i] { kept.push(found[at + i].clone()) } }
+        at += n
+    }
+    found = move kept
+}
+
+fn contains(path: str, needle: str, latest: Atomic<u64>, ticket: u64) -> bool needs { std.sys.Fs } {
+    if latest.load(.Relaxed) != ticket { return false }
+    let .Some(body) = (try std.sys.Fs.read(path)).ok() else { return false }
+    let text = if engine.query.zipped_text(engine.text.ext_of(path)) { engine.office.words(body) } else { std.text.from_utf8_lossy(body) }
+    (try std.text.find_fold_from(text, needle, 0)).is_ok()
+}
+
+pub fn is_text(name: str) -> bool {
+    let ext = engine.text.ext_of(name)
+    engine.query.has_text(ext) && !engine.query.zipped_text(ext)
+}
+
+/// Owns every change to the index.
+pub fn indexer(inbox: Mutex<Inbox>, index: Mutex<engine.index.Index>, hwnd: Atomic<u64>, epoch: Atomic<u64>, stop: Atomic<bool>, halt: Atomic<bool>, seen: Atomic<u64>, chores: std.sync.Channel<Chore>, path: str) needs { flashfind.Shell, winfs.WinFs, std.sys.Fs, std.tasks.Tasks } {
+    let set = engine.settings.Settings.new("")
+    let marks: Vec<(str, winfs.Mark)> = []
+    let pending: u64 = 0
+    loop {
+        let .Some(c) = (try chores.recv()).ok() else { break }
+        match move c {
+            .Start { settings } => {
+                set = move settings
+                let t = std.perf.now_ns()
+                let key = set.index_key()
+                let scanned = std.text.replace(path, "index.db", "scan.db")
+                if (try std.sys.Fs.exists(scanned)).ok() ?? false {
+                    let _ = (try std.sys.Fs.remove(path)).ok()
+                    let _ = (try std.sys.Fs.rename(scanned, path)).ok()
+                }
+                let old = (try store.load_index(path)).ok() ?? .None
+                // Set to end the normal read when a scanned index arrived; from here on it is ours.
+                halt.store(false, .Release)
+                if stop.load(.Acquire) { break }
+                let ready = false
+                if move old is .Some(saved) {
+                    if saved.key == key {
+                        marks = parse_marks(saved.marks)
+                        let store.Saved { index: loaded, .. } = move saved
+                        put_index(index, move loaded)
+                        ready = catch_up(index, set, mut marks) is .Some(_)
+                    }
+                }
+                if !ready && !rebuild(inbox, index, hwnd, halt, seen, set, mut marks) { continue }
+                if !ready { save(index, path, key, marks) }
+                epoch.fetch_add(1, .AcqRel)
+                report(inbox, index, hwnd, (std.perf.now_ns() - t) / 1_000_000)
+            }
+            .Dirs { paths } => {
+                let n = apply(index, paths, set)
+                pending += n
+                if n > 0 {
+                    bump(inbox)
+                    report(inbox, index, hwnd, 0)
+                }
+            }
+            .Fresh => {
+                // Several openings may have queued up; the next one covers them all.
+                let n = catch_up(index, set, mut marks)
+                if n is .None && !rebuild(inbox, index, hwnd, halt, seen, set, mut marks) { continue }
+                let k = n ?? std.u64.MAX / 2
+                pending = pending.saturating_add(k)
+                if k > 0 {
+                    bump(inbox)
+                    report(inbox, index, hwnd, 0)
+                }
+                // The journal covers what is not saved yet, so the big write can wait.
+                if pending > 30_000 {
+                    save(index, path, set.index_key(), marks)
+                    pending = 0
+                }
+            }
+            .Live => {
+                let n = catch_up(index, set, mut marks) ?? 0
+                pending = pending.saturating_add(n)
+                if n > 0 {
+                    bump(inbox)
+                    report(inbox, index, hwnd, 0)
+                }
+            }
+            .Rebuild => {
+                let t = std.perf.now_ns()
+                if !rebuild(inbox, index, hwnd, halt, seen, set, mut marks) { continue }
+                save(index, path, set.index_key(), marks)
+                report(inbox, index, hwnd, (std.perf.now_ns() - t) / 1_000_000)
+            }
+            .Save => {
+                if pending > 2000 && catch_up(index, set, mut marks) is .Some(_) {
+                    save(index, path, set.index_key(), marks)
+                    pending = 0
+                }
+            }
+        }
+    }
+}
+
+/// Renews the shown results after a change.
+fn bump(inbox: Mutex<Inbox>) { inbox.with { mut b => { b.status.version += 1 } } }
+
+fn put_index(index: Mutex<engine.index.Index>, move fresh: engine.index.Index) {
+    let slot: Option<engine.index.Index> = .Some(move fresh)
+    index.with { mut ix => { if (try take(mut slot)).ok() is .Some(n) { ix = move n } } }
+}
+
+struct Empty {}
+
+fn take(mut s: Option<engine.index.Index>) -> engine.index.Index fails { Empty } {
+    match move std.mem.replace(mut s, .None) { .Some(v) => v, .None => fail Empty {} }
+}
+
+fn save(index: Mutex<engine.index.Index>, path: str, key: str, marks: Vec<(str, winfs.Mark)>) needs { std.sys.Fs } {
+    let text = marks_text(marks)
+    // A failed save only costs a rebuild at the next start.
+    let _ = index.with { mut ix => { (try store.save_index(path, ix, key, text)).is_ok() } }
+}
+
+fn parse_marks(s: str) -> Vec<(str, winfs.Mark)> {
+    let out: Vec<(str, winfs.Mark)> = []
+    for l in s.split("\n") {
+        let w = std.text.split_whitespace(l)
+        if w.len() != 3 { continue }
+        out.push((w[0].clone(), winfs.Mark { journal: std.num.parse_u64(w[1]) ?? 0, next: std.num.parse_u64(w[2]) ?? 0 }))
+    }
+    out
+}
+
+/// The drives the indexed folders are on, such as "C:".
+fn drives(roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in roots {
+        if r.len() < 2 { continue }
+        let d = std.text.upper(r[..2])
+        if !out.contains(d) { out.push(move d) }
+    }
+    out
+}
+
+fn mark_all(roots: Vec<str>) -> Vec<(str, winfs.Mark)> needs { winfs.WinFs } {
+    let out: Vec<(str, winfs.Mark)> = []
+    for d in drives(roots) { if winfs.mark(d) is .Some(m) { out.push((d.clone(), m)) } }
+    out
+}
+
+/// Applies what the journal says changed since `marks` and moves them forward.
+/// `.None` means a drive cannot answer and the index must be rebuilt.
+fn catch_up(index: Mutex<engine.index.Index>, set: engine.settings.Settings, mut marks: Vec<(str, winfs.Mark)>) -> Option<u64> needs { winfs.WinFs } {
+    // Taken first, so a change made while we read is seen again next time instead of missed.
+    let fresh = mark_all(set.roots)
+    // Drives without a journal are followed by the watcher; if there are only those, all is current.
+    if fresh.len() < drives(set.roots).len() { return .None }
+    let n: u64 = 0
+    for d in drives(set.roots) {
+        let .Some(at) = marks.find_index({ m => m.0 == d }) else { return .None }
+        let .Some(dirs) = winfs.changed(d, marks[at].1, 20_000) else { return .None }
+        n += apply(index, dirs, set)
+    }
+    marks = move fresh
+    .Some(n)
+}
+
+/// Re-reads the given folders and brings the index in line. Returns how much changed.
+fn apply(index: Mutex<engine.index.Index>, dirs: Vec<str>, set: engine.settings.Settings) -> u64 needs { winfs.WinFs } {
+    if dirs.len() == 0 { return 0 }
+    let rules = winfs.Rules.new(set.exclude, set.hidden, set.roots)
+    // Only this thread changes the index, so the ids found here stay right between the locks.
+    let places = index.with { mut ix => ix.locate(dirs) }
+    let changed: u64 = 0
+    let l = engine.index.Listing.new()
+    let links: Vec<u64> = []
+    for i in 0..dirs.len() {
+        if places[i].id == engine.index.NONE || rules.excludes(dirs[i]) { continue }
+        // Read outside the lock, so searches carry on meanwhile.
+        let there = winfs.list(dirs[i], rules, mut l, mut links)
+        changed += index.with { mut ix => sync(mut ix, places[i], there, l, rules) }
+    }
+    if changed > 0 { index.with { mut ix => tidy(mut ix) } }
+    changed
+}
+
+fn sync(mut ix: engine.index.Index, at: engine.index.Place, there: bool, l: engine.index.Listing, rules: winfs.Rules) -> u64 needs { winfs.WinFs } {
+    let flags = ix.flags[at.id.to_u64()]
+    if flags & engine.index.DEAD != 0 { return 0 }
+    // Unreadable is not gone: a folder that was deleted disappears with its parent's listing.
+    if !there { return 0 }
+    let fresh: Vec<u32> = []
+    let n = ix.sync_kids(at.id, at.kids, l, mut fresh)
+    if fresh.len() > 0 { winfs.fill(mut ix, move fresh, rules) }
+    n
+}
+
+fn tidy(mut ix: engine.index.Index) {
+    ix.sweep()
+    if ix.dead > 2000 && ix.dead * 4 > ix.len() {
+        let old = std.mem.replace(mut ix, engine.index.Index.new())
+        ix = engine.index.Index.compact(move old)
+    }
+}
+
+/// Builds the index folder by folder. Into an empty index, results show up while it grows; otherwise
+/// the old index keeps answering until the new one is complete. False when it was told to stop.
+fn rebuild(inbox: Mutex<Inbox>, index: Mutex<engine.index.Index>, hwnd: Atomic<u64>, stop: Atomic<bool>, seen: Atomic<u64>, set: engine.settings.Settings, mut marks: Vec<(str, winfs.Mark)>) -> bool needs { flashfind.Shell, winfs.WinFs, std.tasks.Tasks } {
+    marks = mark_all(set.roots)
+    let rules = winfs.Rules.new(set.exclude, set.hidden, set.roots)
+    let roots = distinct(set.roots)
+    let live = index.with { mut ix => ix.len() == 0 }
+    let side: Mutex<engine.index.Index> = Mutex.new(engine.index.Index.new())
+    let all = true
+    for i in 0..roots.len() {
+        inbox.with { mut b => {
+            b.status.indexing = true
+            b.status.roots_done = i
+            b.status.roots_all = roots.len()
+        } }
+        wake(hwnd)
+        let one: Vec<str> = [roots[i].clone()]
+        let done = if live { winfs.build(index, one, rules, set.threads, stop, seen) } else { winfs.build(side, one, rules, set.threads, stop, seen) }
+        if !done {
+            all = false
+            break
+        }
+    }
+    let whole = Mutex.into_inner(move side)
+    if live { index.with { mut ix => ix.shrink() } } else if all {
+        whole.shrink()
+        put_index(index, move whole)
+    }
+    inbox.with { mut b => {
+        b.status.indexing = false
+        b.status.roots_done = roots.len()
+    } }
+    wake(hwnd)
+    all
+}
+
+/// Drops folders that lie inside another listed folder.
+pub fn distinct(roots: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..roots.len() {
+        let inside = false
+        for j in 0..roots.len() {
+            if i == j || !winfs.under(roots[i], roots[j]) { continue }
+            // Of two equal entries the first one stays.
+            if roots[i].len() > roots[j].len() || j < i { inside = true }
+        }
+        if !inside { out.push(roots[i].clone()) }
+    }
+    out
+}
+
+fn report(inbox: Mutex<Inbox>, index: Mutex<engine.index.Index>, hwnd: Atomic<u64>, ms: u64) needs { flashfind.Shell } {
+    let r = index.with { mut ix => (ix.live(), ix.bytes()) }
+    inbox.with { mut b => {
+        b.status.records = r.0
+        b.status.bytes = r.1
+        if ms > 0 { b.status.index_ms = ms }
+    } }
+    wake(hwnd)
+}
+
+/// The elevated process: reads every indexed drive from its file table and leaves `scan.db` in `dir`,
+/// with what happened in `scan.log`. When a table cannot be read it gives up at once, because the
+/// launcher is already reading the folders the normal way.
+/// Folders that are not whole NTFS drives are read the normal way.
+pub fn scan(dir: str, set: engine.settings.Settings) -> bool needs { winfs.WinFs, std.sys.Fs, std.tasks.Tasks } {
+    let marks = mark_all(set.roots)
+    let rules = winfs.Rules.new(set.exclude, set.hidden, set.roots)
+    let ix = engine.index.Index.new()
+    let rest: Vec<str> = []
+    let log = ""
+    let began = std.perf.now_ns()
+    let _ = (try std.sys.Fs.remove("${dir}\\scan.log")).ok()
+    for r in distinct(set.roots) {
+        if r.len() == 3 {
+            let why = ""
+            let ok = winfs.read_table(mut ix, "${r[..2]}", rules, set.threads, mut why) is .Some(_)
+            log.push("${r} ${if ok { "read" } else { "failed" }} after ${(std.perf.now_ns() - began) / 1_000_000} ms: ${why}\n")
+            if ok { continue }
+            let _ = (try std.sys.write_text("${dir}\\scan.log", log)).ok()
+            return false
+        }
+        rest.push(r.clone())
+    }
+    let all: Mutex<engine.index.Index> = Mutex.new(move ix)
+    let _ = winfs.build(all, rest, rules, set.threads, Atomic.new(false), Atomic.new(0))
+    let done = Mutex.into_inner(move all)
+    let _ = (try std.sys.Fs.remove("${dir}\\scan.tmp")).ok()
+    if (try store.save_index("${dir}\\scan.tmp", done, set.index_key(), marks_text(marks))).is_err() { return false }
+    log.push("${done.len()} entries saved after ${(std.perf.now_ns() - began) / 1_000_000} ms\n")
+    let _ = (try std.sys.write_text("${dir}\\scan.log", log)).ok()
+    let _ = (try std.sys.Fs.remove("${dir}\\scan.db")).ok()
+    (try std.sys.Fs.rename("${dir}\\scan.tmp", "${dir}\\scan.db")).is_ok()
+}
+
+fn marks_text(marks: Vec<(str, winfs.Mark)>) -> str {
+    let text = ""
+    for m in marks { text.push("${m.0} ${m.1.journal} ${m.1.next}\n") }
+    text
+}
+
+/// Folders on drives without a change journal. Only these need live notifications: for the rest the
+/// journal is read when the launcher opens, which costs nothing in between.
+pub fn unjournaled(roots: Vec<str>) -> Vec<str> needs { winfs.WinFs } {
+    [r.clone() for r in distinct(roots) if r.len() < 2 || winfs.mark(r[..2]) is .None]
+}
+
+/// Waits for folder changes. `epoch` moves when the folders to watch change; `stop` ends the thread.
+pub fn watcher(epoch: Atomic<u64>, stop: Atomic<bool>, roots: Mutex<Vec<str>>, chores: std.sync.Channel<Chore>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let seen: u64 = 0
+    while !stop.load(.Acquire) {
+        let e = epoch.load(.Acquire)
+        if e == seen {
+            if (try std.tasks.sleep(std.time.millis(1000))).is_err() { return }
+            continue
+        }
+        seen = e
+        let list = roots.with { mut r => r.clone() }
+        if list.len() == 0 { continue }
+        if (try watch_until(seen, list, epoch, stop, chores)).is_err() {
+            // Without notifications the journal still catches up when the launcher next starts.
+            continue
+        }
+    }
+}
+
+fn watch_until(mine: u64, list: Vec<str>, epoch: Atomic<u64>, stop: Atomic<bool>, chores: std.sync.Channel<Chore>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let w = watch.Watch.open(watch.Config { ignore: ["node_modules", ".git"], coalesce_ms: 400, gitignore: false })?
+    defer watch.Watch.close(move w)
+    for r in list { let _ = w.attach(r) }
+    let batch: Vec<watch.Event> = []
+    let over: Vec<watch.Overflow> = []
+    while !stop.load(.Acquire) && epoch.load(.Acquire) == mine {
+        let _ = w.next_batch(mut batch, 1000)?
+        if w.take_overflow(mut over) > 0 {
+            over.clear()
+            let _ = chores.try_send(.Fresh)
+        }
+        if batch.len() == 0 { continue }
+        let dirs: Set<str> = Set.new()
+        for e in batch { dirs.insert(parent_of(std.text.from_utf8_lossy(slashes(e.path)))) }
+        batch.clear()
+        let _ = chores.try_send(.Dirs { paths: dirs.items() })
+    }
+}
+
+/// `watch` reports forward slashes.
+fn slashes(p: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes: [u8] = p
+    for b in bytes { out.push(if b == '/' { '\\' } else { b }) }
+    out
+}
+
+/// Talks to the Windows shell.
+pub fn sheller(inbox: Mutex<Inbox>, hwnd: Atomic<u64>, errands: std.sync.Channel<Errand>, asks: std.sync.Channel<Ask>) needs { std.Unsafe, flashfind.Shell, flashfind.Com, std.sys.Fs } {
+    let _ = flashfind.Shell.com_start(0, 2)
+    loop {
+        let .Some(e) = (try errands.recv()).ok() else { break }
+        match move e {
+            .Apps => {
+                let list = flashfind.shell.list_apps()
+                if list.len() > 0 { let _ = asks.try_send(.Apps { list: move list }) }
+            }
+            .Icon { key, target, px } => {
+                let img = flashfind.shell.image(target, px, false)
+                inbox.with { mut b => { b.icons.push((key.clone(), img.clone())) } }
+                wake(hwnd)
+            }
+            .Preview { target, px, kind } => {
+                let text = if kind == .File && is_text(target) { opening(target) } else { "" }
+                let img: Option<flashfind.shell.Image> = if text.len() > 0 { .None } else { flashfind.shell.image(target, px, kind == .File) }
+                let p = Preview { target: move target, image: move img, text: move text }
+                inbox.with { mut b => { b.preview = .Some(p.clone()) } }
+                wake(hwnd)
+            }
+            .Open { target, admin } => { if !flashfind.shell.open(target, admin) { say(inbox, hwnd, "Windows could not open that") } }
+            .Run { file, args, show } => { if !flashfind.shell.run(file, args, show) { say(inbox, hwnd, "Windows could not start that") } }
+            .Reveal { target } => { if !flashfind.shell.reveal(target) { say(inbox, hwnd, "Could not open the folder") } }
+            .Command { name } => command(name)
+            .Scan { exe, dir } => {
+                let ok = flashfind.shell.elevate(exe, "--scan --data \"${dir}\" --tell ${hwnd.load(.Acquire)}")
+                if ok { let _ = flashfind.Shell.post(hwnd.load(.Acquire), flashfind.WM_SCANNED, 2, 0) } else { say(inbox, hwnd, "Not started. Reading carries on the normal way") }
+            }
+            .Pick { owner } => {
+                let p = flashfind.shell.pick_folder(owner)
+                if p.len() > 0 {
+                    inbox.with { mut b => { b.picked = p.clone() } }
+                    wake(hwnd)
+                }
+            }
+        }
+    }
+}
+
+fn say(inbox: Mutex<Inbox>, hwnd: Atomic<u64>, text: str) needs { flashfind.Shell } {
+    inbox.with { mut b => { b.note = text.clone() } }
+    wake(hwnd)
+}
+
+fn command(name: str) needs { flashfind.Shell } {
+    match name {
+        "lock" => { let _ = flashfind.Shell.lock_station() }
+        "sleep" => { let _ = flashfind.Shell.suspend(0, 0, 0) }
+        "restart" => { let _ = flashfind.shell.run("shutdown.exe", "/r /t 0", 0) }
+        "shutdown" => { let _ = flashfind.shell.run("shutdown.exe", "/s /t 0", 0) }
+        "signout" => { let _ = flashfind.shell.run("shutdown.exe", "/l", 0) }
+        // Windows asks for confirmation itself.
+        "empty-bin" => { let _ = flashfind.Shell.empty_bin(0, 0, 0) }
+        "task-manager" => { let _ = flashfind.shell.open("taskmgr.exe", false) }
+        _ => {}
+    }
+}
+
+/// The first lines of a text file, for the preview.
+fn opening(path: str) -> str needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok()
+    let .Some(s) = st else { return "" }
+    if s.len > 2_097_152 { return "" }
+    let .Some(body) = (try std.sys.Fs.read(path)).ok() else { return "" }
+    let out: Vec<u8> = []
+    let lines: u64 = 0
+    for b in body {
+        if b == 0 { return "" }
+        if b == '\r' { continue }
+        if b == '\n' { lines += 1 }
+        if lines >= 14 || out.len() >= 900 { break }
+        out.push(if b == '\t' { ' ' } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "nested and repeated folders are dropped" {
+    let r = distinct(["C:\\a\\b", "C:\\a", "C:\\ab", "c:\\A"])
+    assert r.len() == 2
+    assert r[0] == "C:\\a"
+    assert r[1] == "C:\\ab"
+}
+
+test "drives of the indexed folders" {
+    let d = drives(["c:\\x", "C:\\y", "D:\\"])
+    assert d.len() == 2 && d[0] == "C:" && d[1] == "D:"
+}

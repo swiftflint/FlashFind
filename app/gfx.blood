@@ -1,0 +1,310 @@
+/// Drawing on a per-pixel-alpha window: Direct2D's software target and DirectWrite text, copied to
+/// the screen by `UpdateLayeredWindow`. No GPU device is created, which keeps memory low.
+/// Sizes are in device-independent units; the render target scales them.
+namespace flashfind.gfx
+
+const IID_D2D: [u8; 16] = [0x47, 0x22, 0x15, 0x06, 0x50, 0x6f, 0x5a, 0x46, 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07]
+const IID_DWRITE: [u8; 16] = [0x5a, 0xee, 0x59, 0xb8, 0x38, 0xd8, 0x5b, 0x4b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48]
+
+/// Text styles.
+pub const INPUT: u64 = 0
+pub const TITLE: u64 = 1
+pub const SUB: u64 = 2
+pub const SMALL: u64 = 3
+pub const HEAD: u64 = 4
+pub const GLYPH: u64 = 5
+pub const BIG_GLYPH: u64 = 6
+pub const LABEL: u64 = 7
+pub const CENTER: u64 = 8
+pub const WRAP: u64 = 9
+pub const RIGHT: u64 = 10
+pub const MONO: u64 = 11
+pub const STAGE: u64 = 12
+pub const RIGHT_SMALL: u64 = 13
+pub const STYLES: u64 = 14
+
+/// The window's transparent border, where its shadow falls.
+pub const MARGIN: f32 = 36.0
+pub const RADIUS: f32 = 18.0
+const BLUR: f32 = 30.0
+
+@derive(Copy)
+pub struct Fonts { d2d: u64, dw: u64, styles: [u64; 14] }
+
+@derive(Copy)
+pub struct Surface {
+    pub hwnd: u64
+    dc: u64
+    bmp: u64
+    rt: u64
+    brush: u64
+    bold: u64
+    shadow: u64
+    shadow_px: f32
+    pub w: f32
+    pub h: f32
+    pub scale: f32
+}
+
+fn has_font(dw: u64, name: str) -> bool needs { std.Unsafe, flashfind.Com } {
+    let coll: u64 = 0
+    if flashfind.Com.system_fonts(flashfind.slot(dw, 3), dw, mut coll, 0) != 0 { return false }
+    let index: u32 = 0
+    let found: i32 = 0
+    let _ = flashfind.Com.find_family(flashfind.slot(coll, 5), coll, winfs.wide(name), mut index, mut found)
+    flashfind.drop_com(coll)
+    found != 0
+}
+
+/// Creates the shared factories and text styles. `.None` means DirectWrite or Direct2D is missing.
+pub fn Fonts.open() -> Option<Fonts> needs { std.Unsafe, flashfind.Com, flashfind.Draw } {
+    let f = Fonts { d2d: 0, dw: 0, styles: [0; 14] }
+    if flashfind.Draw.d2d(0, IID_D2D, 0, mut f.d2d) != 0 { return .None }
+    if flashfind.Draw.dwrite(0, IID_DWRITE, mut f.dw) != 0 { return .None }
+    // Windows 11 has the variable Segoe family; Windows 10 has the older pair.
+    let modern = has_font(f.dw, "Segoe UI Variable Text")
+    let text = if modern { "Segoe UI Variable Text" } else { "Segoe UI" }
+    let display = if modern { "Segoe UI Variable Display" } else { "Segoe UI" }
+    let icons = if has_font(f.dw, "Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+    let mono = if has_font(f.dw, "Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }
+    // family, weight, size, alignment (0 left, 1 right, 2 center), wraps
+    f.style(INPUT, display, 500, 22.0, 0, false)
+    f.style(TITLE, text, 400, 14.5, 0, false)
+    f.style(SUB, text, 400, 12.0, 0, false)
+    f.style(SMALL, text, 400, 11.5, 0, false)
+    f.style(HEAD, display, 600, 20.0, 0, false)
+    f.style(GLYPH, icons, 400, 17.0, 2, false)
+    f.style(BIG_GLYPH, icons, 400, 40.0, 2, false)
+    f.style(LABEL, text, 600, 12.0, 0, false)
+    f.style(CENTER, text, 500, 12.0, 2, false)
+    f.style(WRAP, text, 400, 12.5, 0, true)
+    f.style(RIGHT, text, 400, 12.0, 1, false)
+    f.style(STAGE, display, 600, 17.0, 0, false)
+    f.style(RIGHT_SMALL, text, 500, 11.5, 1, false)
+    f.style(MONO, mono, 400, 11.0, 0, true)
+    .Some(f)
+}
+
+fn Fonts.style(mut f: Fonts, id: u64, family: str, weight: u32, size: f32, align: u32, wraps: bool) needs { std.Unsafe, flashfind.Com } {
+    let fmt: u64 = 0
+    if flashfind.Com.make_format(flashfind.slot(f.dw, 15), f.dw, winfs.wide(family), 0, weight, 0, 5, size, winfs.wide("en-us"), mut fmt) != 0 { return }
+    let _ = flashfind.Com.set_u32(flashfind.slot(fmt, 3), fmt, align)
+    let _ = flashfind.Com.set_u32(flashfind.slot(fmt, 4), fmt, if wraps { 0 } else { 2 })
+    let _ = flashfind.Com.set_u32(flashfind.slot(fmt, 5), fmt, if wraps { 0 } else { 1 })
+    let sign: u64 = 0
+    if flashfind.Com.make_ellipsis(flashfind.slot(f.dw, 20), f.dw, fmt, mut sign) == 0 {
+        let _ = flashfind.Com.set_trimming(flashfind.slot(fmt, 9), fmt, flashfind.Trimming { kind: 1, delimiter: 0, count: 0 }, sign)
+        flashfind.drop_com(sign)
+    }
+    f.styles[id] = fmt
+}
+
+/// Makes the pixels and brushes for a window of `w` by `h` units at `scale`.
+pub fn Surface.open(f: Fonts, hwnd: u64, w: f32, h: f32, scale: f32, shadow: f32) -> Surface needs { std.Unsafe, flashfind.Com, flashfind.Draw } {
+    let s = Surface { hwnd, dc: flashfind.Draw.dc(0), bmp: 0, rt: 0, brush: 0, bold: 0, shadow: 0, shadow_px: 0.0, w, h, scale }
+    let pw = (w * scale).to_i32()
+    let ph = (h * scale).to_i32()
+    let bits: u64 = 0
+    s.bmp = flashfind.Draw.dib(s.dc, flashfind.Bmi { size: 40, w: pw, h: -ph, planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, important: 0, quad: 0 }, 0, mut bits, 0, 0)
+    let _ = flashfind.Draw.select(s.dc, s.bmp)
+    let dpi = 96.0 * scale
+    // Software rendering, premultiplied BGRA.
+    let _ = flashfind.Com.make_dc_rt(flashfind.slot(f.d2d, 16), f.d2d, flashfind.RtProps { kind: 1, format: 87, alpha: 1, dpi_x: dpi, dpi_y: dpi, usage: 0, level: 0 }, mut s.rt)
+    let none = flashfind.ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let _ = flashfind.Com.solid(flashfind.slot(s.rt, 8), s.rt, none, 0, mut s.brush)
+    let _ = flashfind.Com.solid(flashfind.slot(s.rt, 8), s.rt, none, 0, mut s.bold)
+    s.make_shadow(shadow)
+    s
+}
+
+pub fn Surface.close(s: Surface) needs { std.Unsafe, flashfind.Com, flashfind.Draw, flashfind.Shell } {
+    flashfind.drop_com(s.shadow)
+    flashfind.drop_com(s.brush)
+    flashfind.drop_com(s.bold)
+    flashfind.drop_com(s.rt)
+    let _ = flashfind.Draw.delete_dc(s.dc)
+    let _ = flashfind.Shell.delete_object(s.bmp)
+}
+
+/// Draws the soft shadow of a rounded panel once, as a small tile stretched along the edges.
+fn Surface.make_shadow(mut s: Surface, strength: f32) needs { std.Unsafe, flashfind.Com } {
+    let reach = BLUR + RADIUS
+    let side = ((reach * 2.0 + 4.0) * s.scale).to_u64()
+    s.shadow_px = side.to_f32()
+    let data: Vec<u8> = Vec.filled(side * side * 4, 0)
+    let half = side.to_f32() / 2.0
+    let inner = half - BLUR * s.scale - RADIUS * s.scale
+    for y in 0..side {
+        for x in 0..side {
+            let dx = std.num.max(((x.to_f32() + 0.5) - half).abs() - inner, 0.0)
+            let dy = std.num.max(((y.to_f32() + 0.5) - half).abs() - inner, 0.0)
+            let d = std.num.max((dx * dx + dy * dy).sqrt() - RADIUS * s.scale, 0.0) / (BLUR * s.scale)
+            if d < 1.0 {
+                let k = 1.0 - d
+                data[(y * side + x) * 4 + 3] = (k * k * k * strength * 255.0).to_u8()
+            }
+        }
+    }
+    s.shadow = s.bitmap(data, side.to_u32(), side.to_u32())
+}
+
+/// A bitmap from premultiplied BGRA bytes; 0 when it cannot be made.
+pub fn Surface.bitmap(s: Surface, data: [u8], w: u32, h: u32) -> u64 needs { std.Unsafe, flashfind.Com } {
+    let out: u64 = 0
+    if w == 0 || h == 0 || data.len() < w.to_u64() * h.to_u64() * 4 { return 0 }
+    let _ = flashfind.Com.make_bitmap(flashfind.slot(s.rt, 4), s.rt, w.to_u64() | (h.to_u64() << 32), data, w * 4, flashfind.BitmapProps { format: 87, alpha: 1, dpi_x: 96.0, dpi_y: 96.0 }, mut out)
+    out
+}
+
+pub fn Surface.begin(s: Surface) needs { std.Unsafe, flashfind.Com } {
+    let r = flashfind.Rect { l: 0, t: 0, r: (s.w * s.scale).to_i32(), b: (s.h * s.scale).to_i32() }
+    let _ = flashfind.Com.bind_dc(flashfind.slot(s.rt, 57), s.rt, s.dc, r)
+    flashfind.Com.plain(flashfind.slot(s.rt, 48), s.rt)
+    flashfind.Com.clear(flashfind.slot(s.rt, 47), s.rt, flashfind.ColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+}
+
+/// Finishes the frame. False means drawing failed and the surface must be made again.
+pub fn Surface.end(s: Surface) -> bool needs { std.Unsafe, flashfind.Com } {
+    flashfind.Com.end_draw(flashfind.slot(s.rt, 49), s.rt, 0, 0) == 0
+}
+
+/// Puts the frame on screen at pixel position `x`, `y`.
+pub fn Surface.present(s: Surface, x: i32, y: i32, alpha: f32) needs { flashfind.User } {
+    let at: [flashfind.Pt; 1] = [flashfind.Pt { x, y }]
+    let size: [flashfind.Pt; 1] = [flashfind.Pt { x: (s.w * s.scale).to_i32(), y: (s.h * s.scale).to_i32() }]
+    let blend = flashfind.Blend { op: 0, flags: 0, alpha: (alpha * 255.0).to_u8(), format: 1 }
+    let _ = flashfind.User.update(s.hwnd, 0, .Some(at), .Some(size), s.dc, flashfind.Pt { x: 0, y: 0 }, 0, blend, 2)
+}
+
+/// The panel: shadow, fill and a hairline edge.
+pub fn Surface.panel(s: Surface, r: flashfind.RectF, p: flashfind.theme.Palette) needs { std.Unsafe, flashfind.Com } {
+    s.shade(r)
+    s.plate(r, p)
+}
+
+/// Only the shadow. Panels that sit close together draw all their shadows before any plate.
+pub fn Surface.shade(s: Surface, r: flashfind.RectF) needs { std.Unsafe, flashfind.Com } {
+    let e = BLUR
+    let drop: f32 = 6.0
+    let c = (s.shadow_px / 2.0 - 1.0)
+    let far = s.shadow_px
+    // Three columns by three rows; the middle one is hidden by the panel.
+    let k = e + RADIUS
+    let xs: [f32; 4] = [r.l - e, r.l - e + k, r.r + e - k, r.r + e]
+    let ys: [f32; 4] = [r.t - e + drop, r.t - e + drop + k, r.b + e - k + drop, r.b + e + drop]
+    let us: [f32; 4] = [0.0, c, c + 1.0, far]
+    for j in 0..3u64 {
+        for i in 0..3u64 {
+            if i == 1 && j == 1 { continue }
+            let dst = flashfind.RectF { l: xs[i], t: ys[j], r: xs[i + 1], b: ys[j + 1] }
+            let src = flashfind.RectF { l: us[i], t: us[j], r: us[i + 1], b: us[j + 1] }
+            flashfind.Com.draw_bitmap(flashfind.slot(s.rt, 26), s.rt, s.shadow, dst, 1.0, 1, src)
+        }
+    }
+}
+
+pub fn Surface.plate(s: Surface, r: flashfind.RectF, p: flashfind.theme.Palette) needs { std.Unsafe, flashfind.Com } {
+    s.round(r, RADIUS, p.panel)
+    s.outline(flashfind.RectF { l: r.l + 0.5, t: r.t + 0.5, r: r.r - 0.5, b: r.b - 0.5 }, RADIUS - 0.5, p.line, 1.0)
+}
+
+pub fn Surface.fill(s: Surface, r: flashfind.RectF, c: flashfind.ColorF) needs { std.Unsafe, flashfind.Com } {
+    flashfind.Com.set_color(flashfind.slot(s.brush, 8), s.brush, c)
+    flashfind.Com.fill_rect(flashfind.slot(s.rt, 17), s.rt, r, s.brush)
+}
+
+pub fn Surface.round(s: Surface, r: flashfind.RectF, radius: f32, c: flashfind.ColorF) needs { std.Unsafe, flashfind.Com } {
+    flashfind.Com.set_color(flashfind.slot(s.brush, 8), s.brush, c)
+    flashfind.Com.fill_round(flashfind.slot(s.rt, 19), s.rt, flashfind.RoundF { l: r.l, t: r.t, r: r.r, b: r.b, rx: radius, ry: radius }, s.brush)
+}
+
+pub fn Surface.outline(s: Surface, r: flashfind.RectF, radius: f32, c: flashfind.ColorF, width: f32) needs { std.Unsafe, flashfind.Com } {
+    flashfind.Com.set_color(flashfind.slot(s.brush, 8), s.brush, c)
+    flashfind.Com.draw_round(flashfind.slot(s.rt, 18), s.rt, flashfind.RoundF { l: r.l, t: r.t, r: r.r, b: r.b, rx: radius, ry: radius }, s.brush, width, 0)
+}
+
+/// Draws a bitmap of `size` pixels square, scaled to fit `r`.
+pub fn Surface.picture(s: Surface, bmp: u64, w: f32, h: f32, r: flashfind.RectF, opacity: f32) needs { std.Unsafe, flashfind.Com } {
+    if bmp == 0 { return }
+    flashfind.Com.draw_bitmap(flashfind.slot(s.rt, 26), s.rt, bmp, r, opacity, 1, flashfind.RectF { l: 0.0, t: 0.0, r: w, b: h })
+}
+
+pub fn Surface.clip(s: Surface, r: flashfind.RectF) needs { std.Unsafe, flashfind.Com } { flashfind.Com.clip(flashfind.slot(s.rt, 45), s.rt, r, 0) }
+
+pub fn Surface.unclip(s: Surface) needs { std.Unsafe, flashfind.Com } { flashfind.Com.plain(flashfind.slot(s.rt, 46), s.rt) }
+
+fn layout(f: Fonts, text: str, style: u64, w: f32, h: f32) -> u64 needs { std.Unsafe, flashfind.Com } {
+    let u = std.utf16.utf8_to_utf16(text)
+    let n = u.len().to_u32()
+    u.push(0)
+    let out: u64 = 0
+    let _ = flashfind.Com.make_layout(flashfind.slot(f.dw, 18), f.dw, u, n, f.styles[style], std.num.max(w, 0.0), std.num.max(h, 0.0), mut out)
+    out
+}
+
+/// Two floats as the 8-byte value Win64 passes for a `D2D1_POINT_2F`.
+fn point(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
+
+/// Draws text inside `r`. Every style but WRAP and MONO is centered vertically and cut with "…".
+pub fn Surface.text(s: Surface, f: Fonts, text: str, style: u64, r: flashfind.RectF, c: flashfind.ColorF) needs { std.Unsafe, flashfind.Com } {
+    s.marked(f, text, style, r, c, c, [])
+}
+
+/// Like `text`, with the byte ranges in `spans` drawn heavier and in `strong`.
+pub fn Surface.marked(s: Surface, f: Fonts, text: str, style: u64, r: flashfind.RectF, c: flashfind.ColorF, strong: flashfind.ColorF, spans: [engine.score.Span]) needs { std.Unsafe, flashfind.Com } {
+    if text.len() == 0 { return }
+    let l = layout(f, text, style, r.r - r.l, r.b - r.t)
+    if l == 0 { return }
+    for i in 0..spans.len() {
+        let from = flashfind.field.units(text, spans[i].from)
+        let to = flashfind.field.units(text, spans[i].to)
+        if to <= from { continue }
+        let range = from.to_u64() | ((to - from).to_u64() << 32)
+        let _ = flashfind.Com.set_weight(flashfind.slot(l, 32), l, 650, range)
+        let _ = flashfind.Com.set_effect(flashfind.slot(l, 38), l, s.bold, range)
+    }
+    flashfind.Com.set_color(flashfind.slot(s.brush, 8), s.brush, c)
+    flashfind.Com.set_color(flashfind.slot(s.bold, 8), s.bold, strong)
+    // CLIP | ENABLE_COLOR_FONT
+    flashfind.Com.draw_layout(flashfind.slot(s.rt, 28), s.rt, point(r.l, r.t), l, s.brush, 6)
+    flashfind.drop_com(l)
+}
+
+/// The width of one line of text.
+pub fn Fonts.measure(f: Fonts, text: str, style: u64) -> f32 needs { std.Unsafe, flashfind.Com } {
+    if text.len() == 0 { return 0.0 }
+    let l = layout(f, text, style, 4000.0, 100.0)
+    if l == 0 { return 0.0 }
+    let m = flashfind.TextMetrics { left: 0.0, top: 0.0, width: 0.0, trailing: 0.0, height: 0.0, lw: 0.0, lh: 0.0, depth: 0, lines: 0 }
+    let _ = flashfind.Com.metrics(flashfind.slot(l, 60), l, mut m)
+    flashfind.drop_com(l)
+    m.trailing
+}
+
+/// The x position of byte `at` in a line of text.
+pub fn Fonts.caret_x(f: Fonts, text: str, style: u64, at: u64) -> f32 needs { std.Unsafe, flashfind.Com } {
+    if text.len() == 0 || at == 0 { return 0.0 }
+    let l = layout(f, text, style, 4000.0, 100.0)
+    if l == 0 { return 0.0 }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let m = no_hit()
+    let _ = flashfind.Com.hit_pos(flashfind.slot(l, 65), l, flashfind.field.units(text, at), 0, mut x, mut y, mut m)
+    flashfind.drop_com(l)
+    x
+}
+
+/// The byte nearest to `x` in a line of text.
+pub fn Fonts.byte_at(f: Fonts, text: str, style: u64, x: f32) -> u64 needs { std.Unsafe, flashfind.Com } {
+    if text.len() == 0 { return 0 }
+    let l = layout(f, text, style, 4000.0, 100.0)
+    if l == 0 { return 0 }
+    let trailing: i32 = 0
+    let inside: i32 = 0
+    let m = no_hit()
+    let _ = flashfind.Com.hit_point(flashfind.slot(l, 64), l, x, 50.0, mut trailing, mut inside, mut m)
+    flashfind.drop_com(l)
+    flashfind.field.byte_at(text, m.pos + (if trailing != 0 { m.len } else { 0 }))
+}
+
+fn no_hit() -> flashfind.HitMetrics { flashfind.HitMetrics { pos: 0, len: 0, left: 0.0, top: 0.0, width: 0.0, height: 0.0, level: 0, is_text: 0, trimmed: 0 } }

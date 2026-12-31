@@ -1,0 +1,105 @@
+/// Per-user setup, built into the program: the setup file is the program under another name. Nothing
+/// needs administrator rights and nothing is written outside the user's own folders and registry.
+namespace flashfind.install
+
+const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+const UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FlashFind"
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const CLSID_LINK: str = "00021401-0000-0000-c000-000000000046"
+const IID_LINK: str = "000214f9-0000-0000-c000-000000000046"
+const IID_FILE: str = "0000010b-0000-0000-c000-000000000046"
+const PROGRAMS_MENU: str = "a77f5d77-2e2b-44c3-a6a2-aba601054a51"
+
+fn home() -> str needs { flashfind.Shell } { "${flashfind.shell.folder(flashfind.shell.LOCAL_DATA)}\\Programs\\FlashFind" }
+
+fn link_path() -> str needs { flashfind.Shell } { "${flashfind.shell.folder(PROGRAMS_MENU)}\\FlashFind.lnk" }
+
+fn ask(text: str, flags: u32) -> i32 needs { flashfind.Shell } { flashfind.Shell.message_box(0, winfs.wide_raw(text), winfs.wide("FlashFind"), flags) }
+
+fn reg_text(key: str, name: str, value: str) needs { flashfind.Shell } {
+    let v = winfs.wide_raw(value)
+    let _ = flashfind.Shell.reg_set(HKCU, winfs.wide(key), winfs.wide(name), 1, v, (v.len() * 2).to_u32())
+}
+
+/// Asks a running copy to quit and waits for it, so its file can be replaced.
+fn stop_running() needs { flashfind.User, flashfind.Shell, std.sys.Clock } {
+    for _ in 0..80 {
+        let h = flashfind.User.find_window(winfs.wide(flashfind.CLASS), 0)
+        if h == 0 { return }
+        let _ = flashfind.Shell.post(h, flashfind.WM_QUIT_APP, 0, 0)
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Copies this program into place, retrying while Windows still holds the old file.
+fn copy_self(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(body) = (try std.sys.Fs.read(from)).ok() else { return false }
+    for _ in 0..30 {
+        if (try std.sys.Fs.write(to, body)).is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+fn make_link(target: str, at: str) -> bool needs { std.Unsafe, flashfind.Shell, flashfind.Com } {
+    let link: u64 = 0
+    if flashfind.Shell.com_create(flashfind.shell.guid(CLSID_LINK), 0, 1, flashfind.shell.guid(IID_LINK), mut link) != 0 { return false }
+    let _ = flashfind.Com.set_text(flashfind.slot(link, 20), link, winfs.wide_raw(target))
+    let _ = flashfind.Com.set_text(flashfind.slot(link, 7), link, winfs.wide_raw("Search apps, files and settings"))
+    let _ = flashfind.Com.set_icon_path(flashfind.slot(link, 17), link, winfs.wide_raw(target), 0)
+    let file: u64 = 0
+    let ok = false
+    if flashfind.Com.query(flashfind.slot(link, 0), link, flashfind.shell.guid(IID_FILE), mut file) == 0 {
+        ok = flashfind.Com.save_file(flashfind.slot(file, 6), file, winfs.wide_raw(at), 1) == 0
+        flashfind.drop_com(file)
+    }
+    flashfind.drop_com(link)
+    ok
+}
+
+/// Installs or updates, then starts the installed copy unless `quiet`.
+pub fn install(exe: str, quiet: bool) -> u8 needs { std.Unsafe, flashfind.User, flashfind.Shell, flashfind.Com, std.sys.Fs, std.sys.Clock } {
+    if !quiet && ask("Install FlashFind ${flashfind.VERSION} for your account?\n\nIt opens with Alt + Space.", 0x24) != 6 { return 2 }
+    stop_running()
+    let dir = home()
+    let target = "${dir}\\FlashFind.exe"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() || !copy_self(exe, target) {
+        if !quiet { let _ = ask("The program folder could not be written:\n${dir}", 0x10) }
+        return 1
+    }
+    let _ = flashfind.Shell.com_start(0, 2)
+    let linked = make_link(target, link_path())
+    reg_text(UNINSTALL_KEY, "DisplayName", "FlashFind")
+    reg_text(UNINSTALL_KEY, "DisplayVersion", flashfind.VERSION)
+    reg_text(UNINSTALL_KEY, "DisplayIcon", target)
+    reg_text(UNINSTALL_KEY, "InstallLocation", dir)
+    reg_text(UNINSTALL_KEY, "UninstallString", "\"${target}\" --uninstall")
+    reg_text(UNINSTALL_KEY, "QuietUninstallString", "\"${target}\" --uninstall --quiet")
+    if !linked {
+        if !quiet { let _ = ask("FlashFind is installed, but the Start menu entry could not be made. You can start it from:\n${target}", 0x30) }
+    }
+    if !quiet {
+        let known = (try std.sys.Fs.exists("${flashfind.shell.folder(flashfind.shell.LOCAL_DATA)}\\FlashFind\\data\\index.db")).ok() ?? false
+        let quick = !known && ask("FlashFind is installed. Press Alt + Space to open it.\n\nIt now needs to read the names of your files once. Read the whole drive at once? This usually takes a minute or two, and Windows will ask for administrator approval.\n\nNo reads it in the background instead. That can take several minutes, and you can search meanwhile.", 0x24) == 6
+        let _ = flashfind.shell.run(target, if quick { "--fast-read" } else { "" }, 1)
+    }
+    if linked { 0 } else { 3 }
+}
+
+/// Removes exactly what `install` made. Settings and the index go only when the user agrees.
+pub fn uninstall(quiet: bool) -> u8 needs { flashfind.User, flashfind.Shell, std.sys.Fs, std.sys.Clock } {
+    if !quiet && ask("Remove FlashFind from your account?", 0x24) != 6 { return 2 }
+    stop_running()
+    let _ = (try std.sys.Fs.remove(link_path())).ok()
+    let _ = flashfind.Shell.reg_delete(HKCU, winfs.wide(RUN_KEY), winfs.wide("FlashFind"))
+    let _ = flashfind.Shell.reg_delete_tree(HKCU, winfs.wide(UNINSTALL_KEY))
+    if !quiet && ask("Also delete your FlashFind settings, history and search index?", 0x24) == 6 {
+        let data = "${flashfind.shell.folder(flashfind.shell.LOCAL_DATA)}\\FlashFind\\data"
+        for f in ["user.db", "index.db", "scan.db", "scan.log"] { let _ = (try std.sys.Fs.remove("${data}\\${f}")).ok() }
+    }
+    // A running program cannot delete itself, so a short-lived command does it after we exit. It
+    // names one file, and `rd` without /s only removes the folder if that leaves it empty.
+    let dir = home()
+    let _ = flashfind.shell.run("cmd.exe", "/c ping -n 3 127.0.0.1 >nul & del \"${dir}\\FlashFind.exe\" & rd \"${dir}\"", 0)
+    0
+}

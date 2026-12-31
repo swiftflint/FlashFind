@@ -1,0 +1,300 @@
+/// Draws the launcher.
+namespace flashfind.ui
+
+const M: f32 = flashfind.gfx.MARGIN
+
+pub fn box(l: f32, t: f32, w: f32, h: f32) -> flashfind.RectF { flashfind.RectF { l, t, r: l + w, b: t + h } }
+
+fn letter(c: u32) -> str { std.text.from_utf8_lossy(glyph_bytes(c)) }
+
+fn glyph_bytes(c: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let u: Vec<u16> = [c.to_u16()]
+    engine.text.push_utf16(mut out, u)
+    out
+}
+
+/// Draws an icon-font character centered in `r`.
+pub fn glyph(s: flashfind.gfx.Surface, f: flashfind.gfx.Fonts, c: u32, r: flashfind.RectF, color: flashfind.ColorF) needs { std.Unsafe, flashfind.Com } {
+    s.text(f, letter(c), flashfind.gfx.GLYPH, r, color)
+}
+
+pub fn Ui.paint(mut u: Ui) needs { std.Unsafe, flashfind.Com, flashfind.User, flashfind.Shell, flashfind.Draw } {
+    let .Some(s) = u.face else { return }
+    let p = u.pal
+    let f = u.fonts
+    let h = u.height()
+    u.zones.clear()
+    s.begin()
+    let field = box(M, M, WIDTH, HEAD_H)
+    let body = box(M, M + HEAD_H + GAP, WIDTH, h - HEAD_H - GAP)
+    let open = h > HEAD_H
+    // Both shadows first, so neither falls on the other panel.
+    if open { s.shade(body) }
+    s.shade(field)
+    if open { s.plate(body, p) }
+    s.plate(field, p)
+    u.paint_field(s, p, f)
+    if open {
+        u.paint_bar(s, p, f, body)
+        let top = body.t + BAR_H
+        if u.greets() {
+            glyph(s, f, 0xE946, box(M + 16.0, top + 6.0, 40.0, 40.0), p.accent)
+            s.text(f, "Setting up search for the first time", flashfind.gfx.STAGE, box(M + TEXT_X, top + 2.0, WIDTH - 108.0, 26.0), p.text)
+            let hint = if u.scanning { "Reading the whole drive at once. This usually takes a minute or two." } else { "This can take a few minutes. You can already search what has been found so far." }
+            s.text(f, hint, flashfind.gfx.SUB, box(M + TEXT_X, top + 29.0, WIDTH - 108.0, 20.0), p.soft)
+            top += HELLO_H
+        }
+        if u.items.len() > 0 {
+            let side = u.set.preview && previews(u.items[u.sel])
+            let w = if side { WIDTH - PREVIEW_W } else { WIDTH }
+            u.paint_rows(s, p, f, w, top)
+            if side { u.paint_preview(s, p, f, box(M + w, top, PREVIEW_W - PAD_H, body.b - top - PAD_H)) }
+        } else if h > HEAD_H + GAP + BAR_H + 1.0 {
+            glyph(s, f, 0xE721, box(M + 16.0, top + 8.0, 40.0, 40.0), p.faint)
+            s.text(f, "Nothing found", flashfind.gfx.STAGE, box(M + TEXT_X, top + 4.0, WIDTH - 108.0, 26.0), p.text)
+            let hint = if u.status.indexing { "Still reading your drives. More results will appear." } else { "Check the spelling, or add more folders in settings." }
+            s.text(f, hint, flashfind.gfx.SUB, box(M + TEXT_X, top + 31.0, WIDTH - 108.0, 20.0), p.soft)
+        }
+    }
+    if !s.end() { u.fit(s.scale) }
+}
+
+/// The search field: the flash mark, the text, and how fast the last answer came.
+fn Ui.paint_field(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts) needs { std.Unsafe, flashfind.Com, flashfind.User } {
+    let x = M + TEXT_X
+    let mid = M + HEAD_H / 2.0
+    u.zones.push(Zone { r: box(M, M, WIDTH, HEAD_H), act: .Drag })
+    let mark = box(M + 14.0, mid - 19.0, 38.0, 38.0)
+    s.round(mark, 12.0, p.accent)
+    glyph(s, f, 0xE945, mark, p.on_accent)
+    let gear = box(M + WIDTH - 50.0, mid - 17.0, 34.0, 34.0)
+    u.zones.push(Zone { r: gear, act: .Settings })
+    let on_gear = u.hover == u.zones.len() - 1
+    if on_gear { s.round(gear, 10.0, p.select) }
+    glyph(s, f, 0xE713, gear, if on_gear { p.text } else { p.faint })
+
+    let text = u.field.text
+    let fact = if text.len() > 0 { if u.status.search_us > 0 && u.status.search_us < 1000 { "<1 ms" } else if u.status.search_us > 0 { "${engine.calc.format((u.status.search_us / 100).to_f64() / 10.0, false)} ms" } else { "" } } else if u.status.records > 0 { "${engine.human.count(u.status.records)} files" } else { "" }
+    let fw: f32 = if fact.len() > 0 { f.measure(fact, flashfind.gfx.RIGHT_SMALL) + 8.0 } else { 0.0 }
+    s.text(f, fact, flashfind.gfx.RIGHT_SMALL, box(gear.l - 8.0 - fw, M, fw, HEAD_H), p.faint)
+
+    let right = gear.l - 20.0 - fw
+    let room = right - x
+    let caret = f.caret_x(text, flashfind.gfx.INPUT, u.field.caret)
+    if caret - u.scroll_x > room - 4.0 { u.scroll_x = caret - room + 4.0 }
+    if caret < u.scroll_x { u.scroll_x = caret }
+    s.clip(box(x - 2.0, M, room + 4.0, HEAD_H))
+    if text.len() == 0 {
+        s.text(f, "Find anything on this PC", flashfind.gfx.INPUT, box(x, M, room, HEAD_H - 2.0), p.faint)
+    } else {
+        if u.field.has_selection() {
+            let r = u.field.range()
+            let a = f.caret_x(text, flashfind.gfx.INPUT, r.0) - u.scroll_x
+            let b = f.caret_x(text, flashfind.gfx.INPUT, r.1) - u.scroll_x
+            s.round(flashfind.RectF { l: x + a, t: mid - 15.0, r: x + b, b: mid + 15.0 }, 5.0, flashfind.theme.fade(p.accent, 0.28))
+        }
+        s.text(f, text, flashfind.gfx.INPUT, box(x - u.scroll_x, M, 4000.0, HEAD_H - 2.0), p.text)
+    }
+    if u.caret_on { s.round(box(x + caret - u.scroll_x, mid - 13.0, 2.0, 26.0), 1.0, p.accent) }
+    s.unclip()
+    if u.status.indexing {
+        // The total is unknown until the end, so the line only shows that reading moves on.
+        let n = u.reading.to_f32()
+        let k = 0.04 + 0.92 * n / (n + 900_000.0)
+        s.round(box(x, M + HEAD_H - 7.0, (WIDTH - TEXT_X - 24.0) * k, 3.0), 1.5, p.accent)
+    }
+    // Input method windows open next to the caret.
+    let ctx = flashfind.User.ime(u.hwnd)
+    if ctx != 0 {
+        let at = flashfind.Pt { x: ((x + caret - u.scroll_x) * s.scale).to_i32(), y: ((mid + 14.0) * s.scale).to_i32() }
+        let _ = flashfind.User.ime_place(ctx, flashfind.CompForm { style: 2, at, area: flashfind.Rect { l: 0, t: 0, r: 0, b: 0 } })
+        let _ = flashfind.User.ime_release(u.hwnd, ctx)
+    }
+}
+
+/// The filters, and what the list below holds.
+fn Ui.paint_bar(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts, body: flashfind.RectF) needs { std.Unsafe, flashfind.Com } {
+    let now = filter_of(u.field.text)
+    let x = body.l + 10.0
+    for i in 0..FILTERS.len() {
+        let w = f.measure(FILTERS[i].0, flashfind.gfx.CENTER) + 22.0
+        let r = box(x, body.t + 9.0, w, 28.0)
+        u.zones.push(Zone { r, act: .Filter(i) })
+        let over = u.hover == u.zones.len() - 1
+        if i == now { s.round(r, 14.0, p.select) } else if over { s.round(r, 14.0, p.hover) }
+        s.text(f, FILTERS[i].0, flashfind.gfx.CENTER, r, if i == now { p.text } else { p.soft })
+        x += w + 2.0
+    }
+    let word = if u.note.len() > 0 { u.note.clone() } else if u.status.indexing {
+        if u.scanning { "Reading the whole drive" } else { "${engine.human.count(u.reading)} files found so far" }
+    } else if u.items.len() == 0 { "" } else if u.field.text.len() == 0 { "Recent" } else if u.items.len() == 1 { "1 result" } else if u.items.len() >= 40 { "Best 40" } else { "${u.items.len()} results" }
+    s.text(f, word, flashfind.gfx.RIGHT_SMALL, box(x + 8.0, body.t + 9.0, body.r - 18.0 - x - 8.0, 28.0), if u.note.len() > 0 { p.text } else { p.faint })
+}
+
+/// An item's picture inside `r`, or its symbol.
+fn Ui.paint_icon(mut u: Ui, s: flashfind.gfx.Surface, f: flashfind.gfx.Fonts, it: engine.provide.Item, r: flashfind.RectF, color: flashfind.ColorF, blank: flashfind.ColorF) needs { std.Unsafe, flashfind.Com } {
+    if it.glyph != 0 {
+        glyph(s, f, it.glyph, r, color)
+        return
+    }
+    // One size for every row, so moving the selection never loads anything.
+    u.want_icon(it, (36.0 * s.scale).to_u32())
+    if u.icons.get_view(icon_key(it)) is .Some(pic) { s.picture(pic.bmp, pic.w, pic.h, r, 1.0) } else { s.round(r, 7.0, blank) }
+}
+
+fn Ui.paint_rows(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts, w: f32, y0: f32) needs { std.Unsafe, flashfind.Com } {
+    let rh = row_height(u.set)
+    let y = y0
+    for n in 0..u.rows() {
+        let i = u.top + n
+        if i >= u.items.len() { break }
+        let it = u.items[i].clone()
+        let r = box(M + 8.0, y, w - 18.0, if i == u.sel { card_height(u.set) } else { rh })
+        y = r.b
+        u.zones.push(Zone { r, act: .Row(i) })
+        if i == u.sel {
+            u.paint_card(s, p, f, it, r)
+            continue
+        }
+        if u.hover == u.zones.len() - 1 { s.round(r, 12.0, p.hover) }
+        let tile = box(r.l + 20.0, r.t + (rh - 24.0) / 2.0, 24.0, 24.0)
+        u.paint_icon(s, f, it, tile, p.soft, p.raised)
+        let tx = tile.r + 20.0
+        let room = r.r - 14.0 - tx
+        // The name comes first; where it lives gets what is left, but always something.
+        let nw = std.num.min(f.measure(it.title, flashfind.gfx.TITLE) + 12.0, room - 96.0)
+        let plain = if it.spans.len() > 0 { p.soft } else { p.text }
+        s.marked(f, it.title, flashfind.gfx.TITLE, box(tx, r.t, nw, rh), plain, p.text, it.spans)
+        s.text(f, crumbs(it.sub, u.home, 2), flashfind.gfx.RIGHT, box(tx + nw + 8.0, r.t, room - nw - 8.0, rh), p.faint)
+    }
+    if u.items.len() > u.set.rows {
+        let track = y - y0
+        let all = u.items.len().to_f32()
+        let size = track * u.set.rows.to_f32() / all
+        s.round(box(M + w - 7.0, y0 + track * u.top.to_f32() / all, 3.0, size), 1.5, flashfind.theme.fade(p.faint, 0.6))
+    }
+}
+
+/// The selected result, opened up: its name, the way to it, and what can be done with it.
+fn Ui.paint_card(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts, it: engine.provide.Item, r: flashfind.RectF) needs { std.Unsafe, flashfind.Com } {
+    s.round(r, 14.0, p.stage)
+    let tile = box(r.l + 10.0, r.t + 10.0, 44.0, 44.0)
+    let small = u.set.compact
+    let icon = if small { box(r.l + 16.0, r.t + 13.0, 32.0, 32.0) } else { box(tile.l + 4.0, tile.t + 4.0, 36.0, 36.0) }
+    if it.glyph != 0 && !small { s.round(tile, 12.0, flashfind.theme.fade(p.on_stage, 0.08)) }
+    u.paint_icon(s, f, it, icon, p.spark, flashfind.theme.fade(p.on_stage, 0.08))
+    let tx = r.l + 64.0
+    let tw = r.r - 14.0 - tx
+    let asking = u.confirm.len() > 0
+    let title = if asking { "${it.title}? Press Enter again" } else { it.title.clone() }
+    let spans: Vec<engine.score.Span> = if asking { [] } else { it.spans.clone() }
+    s.marked(f, title, flashfind.gfx.STAGE, box(tx, r.t + 8.0, tw, 24.0), if asking { p.alarm } else { p.on_stage }, if p.dark && asking { p.alarm } else { p.spark }, spans)
+    s.text(f, crumbs(it.sub, u.home, 4), flashfind.gfx.SUB, box(tx, r.t + 32.0, tw, 18.0), p.stage_soft)
+    if small { return }
+    let x = tx
+    let y = r.t + 64.0
+    let word = match it.kind { .Answer => "Copy", .Command => if asking { "Confirm" } else { "Run" }, .Web => "Search", _ => "Open" }
+    x = u.deed(s, p, f, x, y, word, "Enter", .Open, true)
+    if it.kind == .File || it.kind == .Folder {
+        x = u.deed(s, p, f, x, y, "Show in folder", "Ctrl Enter", .Reveal, false)
+        let _ = u.deed(s, p, f, x, y, "Copy path", "Ctrl C", .Copy, false)
+    }
+    if it.kind == .App { let _ = u.deed(s, p, f, x, y, "Run as administrator", "Ctrl Shift Enter", .Admin, false) }
+}
+
+/// One action on the card, with its key. Returns where the next may start.
+fn Ui.deed(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts, x: f32, y: f32, does: str, key: str, act: Deed, main: bool) -> f32 needs { std.Unsafe, flashfind.Com } {
+    let dw = f.measure(does, flashfind.gfx.LABEL)
+    let kw = f.measure(key, flashfind.gfx.SMALL)
+    let r = box(x, y, dw + kw + 28.0, 30.0)
+    u.zones.push(Zone { r, act: .Do(act) })
+    let over = u.hover == u.zones.len() - 1
+    if main { s.round(r, 10.0, if over { flashfind.theme.fade(p.spark, 0.88) } else { p.spark }) } else {
+        s.round(r, 10.0, flashfind.theme.fade(p.on_stage, if over { 0.16 } else { 0.08 }))
+    }
+    s.text(f, does, flashfind.gfx.LABEL, box(r.l + 11.0, r.t, dw + 4.0, 30.0), if main { p.on_spark } else { p.on_stage })
+    s.text(f, key, flashfind.gfx.SMALL, box(r.l + dw + 18.0, r.t, kw + 4.0, 30.0), if main { flashfind.theme.fade(p.on_spark, 0.72) } else { p.stage_soft })
+    r.r + 6.0
+}
+
+/// Replaces the user's own folder with "~", so the part that differs stays visible.
+pub fn shorten(path: str, home: str) -> str {
+    if home.len() > 3 && winfs.under(path, home) { "~${path[home.len()..]}" } else { path.clone() }
+}
+
+/// A path as steps, "~ \u{203A} Work \u{203A} Plans", keeping the first and the last `keep`. Other text is unchanged.
+fn crumbs(path: str, home: str, keep: u64) -> str {
+    if path.len() < 3 || !path.contains("\\") { return path.clone() }
+    let steps: Vec<str> = []
+    for part in shorten(path, home).split("\\") { if part.len() > 0 { steps.push(part.clone()) } }
+    let out = ""
+    let n = steps.len()
+    for i in 0..n {
+        if i > 0 && i + keep < n {
+            if i == 1 { out.push(" \u{203A} \u{2026}") }
+            continue
+        }
+        if i > 0 { out.push(" \u{203A} ") }
+        out.push(steps[i])
+    }
+    out
+}
+
+fn kind_name(it: engine.provide.Item) -> str {
+    match it.kind {
+        .App => "Application"
+        .Folder => "Folder"
+        .File => {
+            let e = std.text.upper(std.text.from_utf8_lossy(engine.text.ext_of(it.title)))
+            if e.len() > 0 { "${e} file" } else { "File" }
+        }
+        _ => ""
+    }
+}
+
+fn Ui.paint_preview(mut u: Ui, s: flashfind.gfx.Surface, p: flashfind.theme.Palette, f: flashfind.gfx.Fonts, r: flashfind.RectF) needs { std.Unsafe, flashfind.Com } {
+    s.round(r, 14.0, p.raised)
+    let it = u.items[u.sel].clone()
+    let side: f32 = if it.kind == .File { 232.0 } else { 88.0 }
+    u.want_preview((side * s.scale).to_u32())
+    let l = r.l + 14.0
+    let w = r.r - r.l - 28.0
+    // The picture takes what the facts below leave free.
+    let facts: f32 = if it.kind == .App { 66.0 } else { 118.0 }
+    let area = box(l, r.t + 14.0, w, std.num.max(r.b - r.t - facts - 22.0, 40.0))
+    if u.pic_for == it.target {
+        if u.pic_text.len() > 0 {
+            s.round(area, 9.0, p.panel)
+            let inner = flashfind.RectF { l: area.l + 11.0, t: area.t + 9.0, r: area.r - 8.0, b: area.b - 8.0 }
+            s.clip(inner)
+            s.text(f, u.pic_text, flashfind.gfx.MONO, inner, p.soft)
+            s.unclip()
+        } else if u.pic.bmp != 0 {
+            let k = std.num.min(std.num.min((area.r - area.l) / u.pic.w, (area.b - area.t) / u.pic.h), 1.0 / s.scale)
+            let pw = u.pic.w * k
+            let ph = u.pic.h * k
+            s.picture(u.pic.bmp, u.pic.w, u.pic.h, box(area.l + (w - pw) / 2.0, area.t + (area.b - area.t - ph) / 2.0, pw, ph), 1.0)
+        }
+    }
+    let y = r.b - facts
+    s.text(f, it.title, flashfind.gfx.LABEL, box(l, y, w, 20.0), p.text)
+    let first = if it.kind == .File && it.size > 0 { "${kind_name(it)}, ${engine.human.size(it.size)}" } else { kind_name(it) }
+    s.text(f, first, flashfind.gfx.SUB, box(l, y + 21.0, w, 18.0), p.soft)
+    if it.kind == .App { return }
+    if it.mtime > 0 { s.text(f, "Changed ${u.when(it.mtime)}", flashfind.gfx.SUB, box(l, y + 40.0, w, 18.0), p.soft) }
+    s.text(f, shorten(it.sub, u.home), flashfind.gfx.WRAP, box(l, y + 62.0, w, 36.0), p.faint)
+}
+
+fn Ui.when(u: Ui, t: u32) -> str { engine.human.date(t.to_u64(), u.clock, u.zone) }
+
+test "paths are shortened" {
+    assert shorten("C:\\Users\\me\\Documents\\x", "C:\\Users\\me") == "~\\Documents\\x"
+    assert shorten("D:\\Work", "C:\\Users\\me") == "D:\\Work"
+}
+
+test "paths read as steps" {
+    assert crumbs("C:\\Users\\me\\Work\\Plans", "C:\\Users\\me", 4) == "~ \u{203A} Work \u{203A} Plans"
+    assert crumbs("C:\\a\\b\\c\\d", "C:\\Users\\me", 2) == "C: \u{203A} \u{2026} \u{203A} c \u{203A} d"
+    assert crumbs("Application", "C:\\Users\\me", 2) == "Application"
+}
