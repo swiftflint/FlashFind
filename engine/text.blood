@@ -1,0 +1,137 @@
+namespace engine.text
+
+/// Lower-cases one ASCII byte and leaves every other byte alone.
+@inline
+pub fn fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@inline
+pub fn is_alpha(b: u8) -> bool { let c = b | 32; c >= 'a' && c <= 'z' }
+
+@inline
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn is_ascii(s: [u8]) -> bool {
+    for b in s { if b >= 0x80 { return false } }
+    true
+}
+
+/// The bytes used for matching: ASCII lower-cased in place, anything else through Unicode case mapping.
+pub fn fold_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    if is_ascii(s) {
+        for b in s { out.push(fold(b)) }
+        return out
+    }
+    let low = std.text.lower(std.text.from_utf8_lossy(s))
+    out.push_bytes(low)
+    out
+}
+
+/// One bit per letter, four for digit classes and one for non-ASCII text. A name can match a term
+/// only when it has every bit of the term, so one AND rejects most of the index.
+@inline
+pub fn mask_bit(b: u8) -> u32 {
+    let c = fold(b)
+    if c >= 'a' && c <= 'z' { return 1u32 << (c - 'a').to_u32() }
+    if c >= '0' && c <= '9' { return 1u32 << (26 + ((c - '0') & 3)).to_u32() }
+    if c >= 0x80 { return 1u32 << 30u32 }
+    0
+}
+
+pub fn mask_of(s: [u8]) -> u32 {
+    let m: u32 = 0
+    if is_ascii(s) {
+        for b in s { m |= mask_bit(b) }
+        return m
+    }
+    // Case mapping can turn a non-ASCII letter into an ASCII one, so take the mask after folding.
+    let f = fold_bytes(s)
+    for b in f { m |= mask_bit(b) }
+    m
+}
+
+/// The mask of a query term. A non-ASCII name may fold differently, so only its ASCII bits are required.
+pub fn term_mask(s: [u8]) -> u32 { mask_of(s) }
+
+/// Appends UTF-16 text as UTF-8. Unpaired surrogates, which NTFS allows, become U+FFFD.
+pub fn push_utf16(mut out: Vec<u8>, src: [u16]) {
+    let i: u64 = 0
+    while i < src.len() {
+        let c = src[i].to_u32()
+        i += 1
+        if c < 0x80 {
+            out.push(c.to_u8())
+            continue
+        }
+        let cp = c
+        if c >= 0xD800 && c < 0xE000 {
+            cp = 0xFFFD
+            if c < 0xDC00 && i < src.len() {
+                let d = src[i].to_u32()
+                if d >= 0xDC00 && d < 0xE000 {
+                    cp = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+                    i += 1
+                }
+            }
+        }
+        if cp < 0x800 {
+            out.push((0xC0 | (cp >> 6)).to_u8())
+            out.push((0x80 | (cp & 63)).to_u8())
+        } else if cp < 0x10000 {
+            out.push((0xE0 | (cp >> 12)).to_u8())
+            out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+            out.push((0x80 | (cp & 63)).to_u8())
+        } else {
+            out.push((0xF0 | (cp >> 18)).to_u8())
+            out.push((0x80 | ((cp >> 12) & 63)).to_u8())
+            out.push((0x80 | ((cp >> 6) & 63)).to_u8())
+            out.push((0x80 | (cp & 63)).to_u8())
+        }
+    }
+}
+
+/// Case-insensitive equality for file names.
+pub fn same_name(a: [u8], b: [u8]) -> bool {
+    if a.len() == b.len() {
+        let i: u64 = 0
+        while i < a.len() && fold(a[i]) == fold(b[i]) { i += 1 }
+        if i == a.len() { return true }
+    }
+    if is_ascii(a) || is_ascii(b) { return false }
+    let x = fold_bytes(a)
+    let y = fold_bytes(b)
+    std.slice.eq(x, y)
+}
+
+/// The extension without its dot, or an empty slice. A leading dot does not start an extension.
+pub fn ext_of(name: [u8]) -> [u8] {
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name[i] == '.' { return name[i + 1..] }
+    }
+    name[name.len()..]
+}
+
+test "folding and masks" {
+    assert std.slice.eq(fold_bytes("ReadMe.TXT"), "readme.txt")
+    assert std.slice.eq(fold_bytes("\u{c9}COLE"), "\u{e9}cole")
+    let name = mask_of("Annual Report 2024.pdf")
+    let q = term_mask("report")
+    assert name & q == q
+    let z = term_mask("zebra")
+    assert name & z != z
+}
+
+test "utf16 names, including unpaired surrogates" {
+    let out: Vec<u8> = []
+    let src: Vec<u16> = [0x41, 0xE9, 0x65E5, 0xD83D, 0xDE80, 0xD800]
+    push_utf16(mut out, src)
+    assert std.text.from_utf8_lossy(out) == "A\u{e9}\u{65e5}\u{1F680}\u{FFFD}"
+}
+
+test "extensions" {
+    assert std.slice.eq(ext_of("a.tar.gz"), "gz")
+    assert ext_of(".gitignore").len() == 0
+    assert ext_of("Makefile").len() == 0
+}

@@ -1,0 +1,264 @@
+/// The search providers that need nothing but the query: applications, calculator, Windows settings,
+/// commands and web search. Each one can be left out without touching the others.
+namespace engine.provide
+
+@derive(Copy, Eq, Show)
+pub enum Kind { App, File, Folder, Answer, Web, Page, Command }
+
+pub fn Kind.code(k: Kind) -> i64 {
+    match k { .App => 0, .File => 1, .Folder => 2, .Answer => 3, .Web => 4, .Page => 5, .Command => 6 }
+}
+
+pub fn Kind.from_code(n: i64) -> Kind {
+    match n { 0 => .App, 2 => .Folder, 3 => .Answer, 4 => .Web, 5 => .Page, 6 => .Command, _ => .File }
+}
+
+/// One result row.
+pub struct Item {
+    pub kind: Kind
+    pub title: str
+    pub sub: str
+    /// What opening it acts on: a path, a link, a command name, or the text to copy.
+    pub target: str
+    pub score: i64
+    pub size: u64
+    pub mtime: u32
+    /// An icon-font character; 0 means the shell supplies the icon.
+    pub glyph: u32
+    pub spans: Vec<engine.score.Span>
+}
+
+pub struct App { pub title: str, pub target: str }
+
+pub fn simple(kind: Kind, title: str, sub: str, target: str, score: i64, glyph: u32) -> Item {
+    Item { kind, title: title.clone(), sub: sub.clone(), target: target.clone(), score, size: 0, mtime: 0, glyph, spans: [] }
+}
+
+/// Where the query's words fall in `title`.
+pub fn mark(q: engine.query.Query, title: str) -> Vec<engine.score.Span> {
+    let out: Vec<engine.score.Span> = []
+    for t in q.terms { engine.score.spans(title, t.bytes, mut out) }
+    out
+}
+
+/// Averages the words' scores; every word must match.
+fn all_words(name: str, q: engine.query.Query, kind: bool) -> i64 {
+    if q.terms.len() == 0 { return 0 }
+    let sum: i64 = 0
+    for t in q.terms {
+        let s = if kind { engine.score.forgiving(name, t.bytes) } else { engine.score.graded(name, t.bytes, false) }
+        if s == 0 { return 0 }
+        sum += s
+    }
+    sum / q.terms.len().to_i64()
+}
+
+/// Applications go ahead of files that match equally well.
+const APP_LEAD: i64 = 160
+
+pub fn apps(q: engine.query.Query, list: [App], mut out: Vec<Item>) {
+    if q.group != .App && q.filtered() { return }
+    for i in 0..list.len() {
+        let s = if q.terms.len() == 0 { 300 } else { all_words(list[i].title, q, true) }
+        if s == 0 { continue }
+        out.push(Item { spans: mark(q, list[i].title), ..simple(.App, list[i].title, "Application", list[i].target, s + APP_LEAD, 0) })
+    }
+}
+
+pub fn calc(q: engine.query.Query, mut out: Vec<Item>) {
+    let .Some(v) = engine.calc.eval(q.text) else { return }
+    out.push(simple(.Answer, engine.calc.format(v, true), "${q.text} =", engine.calc.format(v, false), 5000, 0xE8EF))
+}
+
+/// Windows settings pages: title, words people use for it, and address.
+const PAGES: [(str, str, str); 44] = [
+    ("Display", "screen resolution brightness scale monitor night light", "ms-settings:display"),
+    ("Sound", "audio volume speaker microphone output", "ms-settings:sound"),
+    ("Bluetooth & devices", "bluetooth headphones pair", "ms-settings:bluetooth"),
+    ("Printers & scanners", "printer scanner", "ms-settings:printers"),
+    ("Mouse", "pointer cursor wheel", "ms-settings:mousetouchpad"),
+    ("Touchpad", "trackpad gestures", "ms-settings:devices-touchpad"),
+    ("Typing", "keyboard autocorrect spelling", "ms-settings:typing"),
+    ("Wi-Fi", "wifi wireless network internet", "ms-settings:network-wifi"),
+    ("Network & internet", "ethernet connection ip", "ms-settings:network-status"),
+    ("VPN", "virtual private network", "ms-settings:network-vpn"),
+    ("Mobile hotspot", "tethering share internet", "ms-settings:network-mobilehotspot"),
+    ("Proxy", "network proxy", "ms-settings:network-proxy"),
+    ("Airplane mode", "flight mode", "ms-settings:network-airplanemode"),
+    ("Background", "wallpaper desktop picture", "ms-settings:personalization-background"),
+    ("Colors", "dark mode light mode theme accent", "ms-settings:colors"),
+    ("Themes", "personalize", "ms-settings:themes"),
+    ("Lock screen", "screen saver", "ms-settings:lockscreen"),
+    ("Taskbar", "system tray", "ms-settings:taskbar"),
+    ("Start menu settings", "start layout", "ms-settings:personalization-start"),
+    ("Fonts", "typeface", "ms-settings:fonts"),
+    ("Installed apps", "uninstall remove programs add", "ms-settings:appsfeatures"),
+    ("Default apps", "open with browser file association", "ms-settings:defaultapps"),
+    ("Startup apps", "autostart login boot", "ms-settings:startupapps"),
+    ("Optional features", "windows features", "ms-settings:optionalfeatures"),
+    ("Your account", "profile user picture", "ms-settings:yourinfo"),
+    ("Sign-in options", "password pin hello fingerprint", "ms-settings:signinoptions"),
+    ("Date & time", "clock timezone", "ms-settings:dateandtime"),
+    ("Language & region", "locale input keyboard layout", "ms-settings:regionlanguage"),
+    ("Game Mode", "gaming performance", "ms-settings:gaming-gamemode"),
+    ("Accessibility", "ease of access contrast", "ms-settings:easeofaccess"),
+    ("Text size", "bigger larger font", "ms-settings:easeofaccess-display"),
+    ("Magnifier", "zoom", "ms-settings:easeofaccess-magnifier"),
+    ("Privacy & security", "permissions camera location", "ms-settings:privacy"),
+    ("Windows Update", "updates patches check", "ms-settings:windowsupdate"),
+    ("Windows Security", "defender antivirus firewall", "ms-settings:windowsdefender"),
+    ("Recovery", "reset this pc", "ms-settings:recovery"),
+    ("Storage", "disk space cleanup drive", "ms-settings:storagesense"),
+    ("Power & battery", "sleep energy screen timeout", "ms-settings:powersleep"),
+    ("Notifications", "do not disturb focus alerts", "ms-settings:notifications"),
+    ("Multitasking", "snap windows alt tab desktops", "ms-settings:multitasking"),
+    ("Clipboard", "clipboard history", "ms-settings:clipboard"),
+    ("Remote Desktop", "rdp", "ms-settings:remotedesktop"),
+    ("About this PC", "system specs ram processor computer name version", "ms-settings:about"),
+    ("Activation", "license product key", "ms-settings:activation"),
+]
+
+pub fn pages(q: engine.query.Query, mut out: Vec<Item>) {
+    if q.filtered() { return }
+    for i in 0..PAGES.len() {
+        let own = all_words(PAGES[i].0, q, false)
+        let s = if own > 0 { own } else { all_words(PAGES[i].1, q, false) / 2 }
+        if s < 240 { continue }
+        out.push(Item { spans: mark(q, PAGES[i].0), ..simple(.Page, PAGES[i].0, "Windows settings", PAGES[i].2, s + 40, 0xE713) })
+    }
+}
+
+/// Commands: title, other words, name, icon, and whether it asks for a second Enter.
+const COMMANDS: [(str, str, str, u32); 11] = [
+    ("Read the whole drive at once", "fast seconds minute index scan rebuild administrator drive", "fast-index", 0xE945),
+    ("Lock", "lock screen computer", "lock", 0xE72E),
+    ("Sleep", "suspend standby", "sleep", 0xE708),
+    ("Restart", "reboot", "restart", 0xE777),
+    ("Shut down", "shutdown power off turn off", "shutdown", 0xE7E8),
+    ("Sign out", "log off logout", "signout", 0xF3B1),
+    ("Empty Recycle Bin", "trash delete", "empty-bin", 0xE74D),
+    ("Task Manager", "processes kill performance", "task-manager", 0xE9D9),
+    ("FlashFind settings", "preferences options", "settings", 0xE713),
+    ("Rebuild search index", "reindex refresh files", "rebuild", 0xE72C),
+    ("Quit FlashFind", "exit close", "quit", 0xE711),
+]
+
+/// True for commands that end the session or cannot be taken back.
+pub fn needs_confirm(name: str) -> bool { name == "restart" || name == "shutdown" || name == "signout" }
+
+/// Offered on its own while the drives are being read the slow way.
+pub fn fast_index() -> Item {
+    simple(.Command, "Finish faster: read the whole drive at once", "Usually a minute or two. Windows asks for administrator approval", "fast-index", 0, 0xE945)
+}
+
+pub fn commands(q: engine.query.Query, mut out: Vec<Item>) {
+    if q.filtered() { return }
+    for i in 0..COMMANDS.len() {
+        let own = all_words(COMMANDS[i].0, q, false)
+        let s = if own > 0 { own } else { all_words(COMMANDS[i].1, q, false) / 2 }
+        if s < 240 { continue }
+        out.push(Item { spans: mark(q, COMMANDS[i].0), ..simple(.Command, COMMANDS[i].0, "Command", COMMANDS[i].2, s + 60, COMMANDS[i].3) })
+    }
+}
+
+fn encode(s: str) -> str {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let bytes: [u8] = s
+    for b in bytes {
+        if engine.text.is_alpha(b) && b < 0x80 || engine.text.is_digit(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const DOMAINS: [str; 16] = ["com", "org", "net", "io", "dev", "app", "co", "ai", "gov", "edu", "uk", "de", "fr", "pk", "in", "me"]
+
+/// True for text that is plainly a web address.
+fn is_address(s: str) -> bool {
+    if s.contains(" ") { return false }
+    if s.starts_with("https://") || s.starts_with("http://") { return s.len() > 8 }
+    let host: view str = match (try s.find("/")).ok() { .Some(i) => s[..i], .None => s[0..] }
+    let .Some(dot) = (try std.text.rfind(host, ".")).ok() else { return false }
+    if dot == 0 { return false }
+    let end: view str = host[dot + 1..]
+    for d in DOMAINS { if end == d { return true } }
+    false
+}
+
+/// The web search row, plus "open this address" when the query is one. Nothing is sent anywhere
+/// until the user opens it in their own browser.
+pub fn web(q: engine.query.Query, site: str, mut out: Vec<Item>) {
+    if q.text.len() == 0 || q.filtered() { return }
+    if is_address(q.text) {
+        let link = if q.text.starts_with("http") { q.text.clone() } else { "https://${q.text}" }
+        out.push(simple(.Web, "Open ${q.text}", "Web address", link, 900, 0xE774))
+    }
+    let name = match site { "duckduckgo" => "DuckDuckGo", "bing" => "Bing", _ => "Google" }
+    let base = match site { "duckduckgo" => "https://duckduckgo.com/?q=", "bing" => "https://www.bing.com/search?q=", _ => "https://www.google.com/search?q=" }
+    out.push(simple(.Web, "Search ${name} for \u{201c}${q.text}\u{201d}", "Opens in your browser", "${base}${encode(q.text)}", 1, 0xE721))
+}
+
+/// How much past use lifts an item: more for frequent and for recent.
+pub fn habit(count: u64, last: u64, now: u64) -> i64 {
+    let days = if now > last { (now - last) / 86_400 } else { 0 }
+    let fresh: i64 = if days < 1 { 60 } else if days < 7 { 40 } else if days < 30 { 20 } else { 0 }
+    std.num.min(count.to_i64() * 18, 110) + fresh
+}
+
+/// Best first. Scattered-letter and typo matches are guesses, so they go once there is a clear hit.
+pub fn order(mut v: Vec<Item>, limit: u64) {
+    v.sort_by { a, b => b.score.cmp(a.score) }
+    if v.len() > 0 && v[0].score >= engine.score.WORD - 60 { v.retain { it => it.kind == .Web || it.score >= engine.score.FUZZY_TOP - 60 + (if it.kind == .App { APP_LEAD } else { 0 }) } }
+    v.truncate(limit)
+}
+
+test "applications: exact, fuzzy, typo" {
+    let list: Vec<App> = [App { title: "Google Chrome", target: "a" }, App { title: "Visual Studio Code", target: "b" }, App { title: "Notepad", target: "c" }]
+    let out: Vec<Item> = []
+    apps(engine.query.parse("vsc", 0), list, mut out)
+    assert out.len() == 1 && out[0].title == "Visual Studio Code"
+    out.clear()
+    apps(engine.query.parse("chorme", 0), list, mut out)
+    assert out.len() == 1 && out[0].title == "Google Chrome"
+    out.clear()
+    apps(engine.query.parse("ext:pdf", 0), list, mut out)
+    assert out.len() == 0
+}
+
+test "settings pages match on everyday words" {
+    let out: Vec<Item> = []
+    pages(engine.query.parse("wallpaper", 0), mut out)
+    assert out.len() == 1 && out[0].target == "ms-settings:personalization-background"
+}
+
+test "web rows encode the query and spot addresses" {
+    let out: Vec<Item> = []
+    web(engine.query.parse("caf\u{e9} & tea", 0), "google", mut out)
+    assert out.len() == 1
+    assert out[0].target == "https://www.google.com/search?q=caf%C3%A9%20%26%20tea"
+    out.clear()
+    web(engine.query.parse("github.com/x", 0), "bing", mut out)
+    assert out.len() == 2 && out[0].target == "https://github.com/x"
+    out.clear()
+    web(engine.query.parse("report.pdf", 0), "bing", mut out)
+    assert out.len() == 1
+}
+
+test "commands that end the session ask first" {
+    assert needs_confirm("shutdown")
+    assert !needs_confirm("lock")
+}
+
+test "guesses go away once something fits well" {
+    let list: Vec<App> = [App { title: "Notepad", target: "a" }, App { title: "Install Additional Tools for Node.js", target: "b" }, App { title: "OneNote", target: "c" }]
+    let out: Vec<Item> = []
+    apps(engine.query.parse("note", 0), list, mut out)
+    order(mut out, 10)
+    assert out.len() == 2 && out[0].title == "Notepad"
+}

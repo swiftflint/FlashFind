@@ -1,0 +1,146 @@
+/// User settings. They are stored as text pairs, so an unknown or damaged value falls back to its
+/// default instead of stopping the launcher.
+namespace engine.settings
+
+pub const PROVIDERS: [str; 8] = ["apps", "files", "folders", "recent", "calc", "settings", "commands", "web"]
+
+pub struct Settings {
+    pub theme: str
+    pub accent: str
+    pub compact: bool
+    pub preview: bool
+    pub animate: bool
+    pub hotkey_mods: u32
+    pub hotkey_key: u32
+    pub autostart: bool
+    pub tray: bool
+    pub hide_on_blur: bool
+    pub rows: u64
+    /// One flag for each name in `PROVIDERS`.
+    pub providers: Vec<bool>
+    pub web: str
+    pub roots: Vec<str>
+    pub exclude: Vec<str>
+    pub hidden: bool
+    pub threads: u64
+    pub trim: bool
+    pub history: bool
+    /// Where the user dragged the launcher, in thousandths of the monitor's free space.
+    pub pos_x: u64
+    pub pos_y: u64
+}
+
+pub fn default_exclude() -> Vec<str> {
+["$$RECYCLE.BIN", "System Volume Information"]
+}
+
+pub fn Settings.new(home: str) -> Settings {
+    Settings {
+        theme: "system", accent: "amber", compact: false, preview: true, animate: true,
+        hotkey_mods: 1, hotkey_key: 0x20, autostart: false, tray: true, hide_on_blur: true, rows: 8,
+        providers: Vec.filled(PROVIDERS.len(), true), web: "google", roots: [home.clone()], exclude: default_exclude(),
+        hidden: true, threads: 8, trim: true, history: true, pos_x: 500, pos_y: 220,
+    }
+}
+
+pub fn Settings.enabled(s: Settings, name: str) -> bool {
+    for i in 0..PROVIDERS.len() { if PROVIDERS[i] == name { return s.providers[i] } }
+    false
+}
+
+fn flag(b: bool) -> str { if b { "1" } else { "0" } }
+
+fn number(s: str, low: u64, high: u64, other: u64) -> u64 {
+    let n = std.num.parse_u64(s) ?? other
+    if n < low || n > high { other } else { n }
+}
+
+fn one_of(s: str, allowed: [str], other: str) -> str {
+    for a in allowed { if a == s { return s.clone() } }
+    other.clone()
+}
+
+fn lines(s: str) -> Vec<str> { [l.clone() for l in s.split("\n") if l.len() > 0] }
+
+fn joined(v: [str]) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push("\n") }
+        out.push(v[i])
+    }
+    out
+}
+
+pub fn Settings.pairs(s: Settings) -> Vec<(str, str)> {
+    let on = ""
+    for p in s.providers { on.push(flag(p)) }
+    [
+        ("theme", s.theme.clone()), ("accent", s.accent.clone()), ("compact", flag(s.compact)),
+        ("preview", flag(s.preview)), ("animate", flag(s.animate)),
+        ("hotkey_mods", "${s.hotkey_mods}"), ("hotkey_key", "${s.hotkey_key}"),
+        ("autostart", flag(s.autostart)), ("tray", flag(s.tray)), ("hide_on_blur", flag(s.hide_on_blur)),
+        ("rows", "${s.rows}"), ("providers", move on), ("web", s.web.clone()),
+        ("roots", joined(s.roots)), ("exclude", joined(s.exclude)), ("hidden", flag(s.hidden)),
+        ("threads", "${s.threads}"), ("trim", flag(s.trim)), ("history", flag(s.history)),
+        ("pos_x", "${s.pos_x}"), ("pos_y", "${s.pos_y}"),
+    ]
+}
+
+pub fn Settings.apply(mut s: Settings, key: str, value: str) {
+    let yes = value == "1"
+    match key {
+        "theme" => { s.theme = one_of(value, ["system", "dark", "light"], "system") }
+        "accent" => { s.accent = one_of(value, ["amber", "moss", "sky", "rose", "system"], "amber") }
+        "compact" => { s.compact = yes }
+        "preview" => { s.preview = yes }
+        "animate" => { s.animate = yes }
+        "hotkey_mods" => { s.hotkey_mods = number(value, 1, 15, 1).to_u32() }
+        "hotkey_key" => { s.hotkey_key = number(value, 1, 254, 0x20).to_u32() }
+        "autostart" => { s.autostart = yes }
+        "tray" => { s.tray = yes }
+        "hide_on_blur" => { s.hide_on_blur = yes }
+        "rows" => { s.rows = number(value, 5, 10, 8) }
+        "providers" => {
+            let b: [u8] = value
+            for i in 0..s.providers.len() { if i < b.len() { s.providers[i] = b[i] == '1' } }
+        }
+        "web" => { s.web = one_of(value, ["google", "duckduckgo", "bing"], "google") }
+        "roots" => { s.roots = lines(value) }
+        "exclude" => { s.exclude = lines(value) }
+        "hidden" => { s.hidden = yes }
+        "threads" => { s.threads = number(value, 1, 16, 4) }
+        "trim" => { s.trim = yes }
+        "history" => { s.history = yes }
+        "pos_x" => { s.pos_x = number(value, 0, 1000, 500) }
+        "pos_y" => { s.pos_y = number(value, 0, 1000, 220) }
+        _ => {}
+    }
+}
+
+/// Changes when the index has to be rebuilt. The leading number counts changes to the rules themselves.
+pub fn Settings.index_key(s: Settings) -> str { "5|${joined(s.roots)}|${joined(s.exclude)}|${flag(s.hidden)}" }
+
+test "settings survive a round trip" {
+    let a = Settings.new("C:\\Users\\me")
+    a.theme = "light"
+    a.roots.push("D:\\Work")
+    a.providers[7] = false
+    let b = Settings.new("x")
+    for p in a.pairs() { b.apply(p.0, p.1) }
+    assert b.theme == "light"
+    assert b.roots.len() == 2
+    assert b.roots[1] == "D:\\Work"
+    assert !b.enabled("web")
+    assert b.enabled("apps")
+    assert a.index_key() == b.index_key()
+}
+
+test "damaged values fall back" {
+    let s = Settings.new("x")
+    s.apply("rows", "900")
+    s.apply("theme", "neon")
+    s.apply("hotkey_key", "abc")
+    assert s.rows == 8
+    assert s.theme == "system"
+    assert s.hotkey_key == 0x20
+}

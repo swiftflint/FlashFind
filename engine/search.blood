@@ -1,0 +1,324 @@
+/// Scans the index for a query and keeps the best results.
+namespace engine.search
+
+pub struct Hit { pub id: u32, pub score: i64 }
+
+/// A search is over as soon as `latest`, the newest search's number, moves past its own.
+@inline
+fn over(latest: std.sync.Atomic<u64>, mine: u64) -> bool { latest.load(.Relaxed) != mine }
+
+pub struct Options {
+    pub limit: u64
+    pub files: bool
+    pub folders: bool
+}
+
+/// The largest file `content:` opens.
+pub const MAX_TEXT: u64 = 8_388_608
+/// Words past the seventh are not looked for in folder names.
+const FOLDER_WORDS: u64 = 7
+/// The most `bonus` can add.
+const MAX_BONUS: i64 = 70
+const WITHIN: u8 = 128
+
+/// How well every distinct name fits the query, worked out once per name instead of once per file.
+struct Fit {
+    /// One score per name for each query word; 0 is no match.
+    terms: Vec<Vec<u16>>
+    /// For the `in:` filter.
+    within: Vec<u16>
+    /// With several words, all of them together: the score plus `BASE`, 0 for no match, and the
+    /// words a folder above still has to supply.
+    all: Vec<u16>
+    missing: Vec<u8>
+}
+
+const BASE: i64 = 2000
+
+/// Joins the words' scores for names `from..to`. All but one word may match a folder above instead,
+/// so "invoices march" finds march.pdf inside Invoices.
+fn join_terms(terms: Vec<Vec<u16>>, from: u64, to: u64) -> (Vec<u16>, Vec<u8>) {
+    let n = terms.len()
+    let all: Vec<u16> = Vec.filled(to - from, 0)
+    let missing: Vec<u8> = Vec.filled(to - from, 0)
+    for w in from..to {
+        let own: i64 = 0
+        let hits: i64 = 0
+        let need: u8 = 0
+        let lost = false
+        for t in 0..n {
+            let x = terms[t][w].to_i64()
+            if x > 0 {
+                own += x
+                hits += 1
+            } else if t < FOLDER_WORDS { need |= 1u8 << t.to_u8() } else { lost = true }
+        }
+        if hits == 0 || lost { continue }
+        all[w - from] = (BASE + own / hits - (n.to_i64() - hits) * 40 + (n.to_i64() - 1) * 20).to_u16()
+        missing[w - from] = need
+    }
+    (all, missing)
+}
+
+/// True when the filters can be judged by the ending of a file's name.
+fn by_ending(q: engine.query.Query) -> bool {
+    if q.ext.len() > 0 { return true }
+    match q.group { .Any | .Folder | .File | .App => false, _ => true }
+}
+
+fn suits(name: [u8], q: engine.query.Query) -> bool {
+    let e = engine.text.ext_of(name)
+    if q.ext.len() > 0 && !engine.text.same_name(e, q.ext) { return false }
+    match q.group { .Any | .Folder | .File | .App => true, other => engine.query.group_for_ext(e) == other }
+}
+
+/// Grades names `from..to` against `t`. With `ending`, names the filters rule out are not looked at
+/// further; an empty `t` then accepts all that remain.
+fn grade(ix: engine.index.Index, q: engine.query.Query, ending: bool, t: [u8], mask: u32, loose: bool, clear: [u16], from: u64, to: u64, latest: std.sync.Atomic<u64>, mine: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(to - from, 0)
+    let masks = ix.mask.view_of()
+    for w in from..to {
+        if w & 4095 == 0 && over(latest, mine) { break }
+        if masks[w] & mask != mask { continue }
+        // The first pass has already found the clear matches.
+        if loose && clear[w] > 0 {
+            out[w - from] = clear[w]
+            continue
+        }
+        if ending && !suits(ix.text(w), q) { continue }
+        out[w - from] = if t.len() == 0 { 300 } else if loose { engine.score.scattered(ix.text(w), t).to_u16() } else { engine.score.graded(ix.text(w), t, false).to_u16() }
+    }
+    out
+}
+
+/// Grades all names against one term, on several threads when there are many.
+fn grade_all(ix: engine.index.Index, q: engine.query.Query, ending: bool, t: [u8], loose: bool, clear: [u16], threads: u64, latest: std.sync.Atomic<u64>, mine: u64) -> Vec<u16> needs { std.tasks.Tasks } {
+    let n = ix.words()
+    let mask = engine.text.term_mask(t)
+    if n < SHARE_FROM || threads < 2 { return grade(ix, q, ending, t, mask, loose, clear, 0, n, latest, mine) }
+    let pieces = threads * 4
+    let step = n / pieces + 1
+    let parts = std.tasks.for_n_bounded(pieces, threads, { k => grade(ix, q, ending, t, mask, loose, clear, std.num.min(k * step, n), std.num.min((k + 1) * step, n), latest, mine) })
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+/// `clear` holds the first pass's scores when this one looks for scattered letters.
+fn fit(ix: engine.index.Index, q: engine.query.Query, loose: bool, clear: Vec<Vec<u16>>, threads: u64, latest: std.sync.Atomic<u64>, mine: u64) -> Fit needs { std.tasks.Tasks } {
+    let f = Fit { terms: [], within: [], all: [], missing: [] }
+    // With several words a folder's name may carry one of them, so endings cannot rule names out.
+    let ending = q.terms.len() < 2 && by_ending(q)
+    if q.terms.len() == 0 && ending { f.terms.push(grade_all(ix, q, true, [], false, [], threads, latest, mine)) }
+    let none: Vec<u16> = []
+    for k in 0..q.terms.len() { f.terms.push(grade_all(ix, q, ending, q.terms[k].bytes, loose, if loose { clear[k].view_of() } else { none.view_of() }, threads, latest, mine)) }
+    if q.within.len() > 0 { f.within = grade_all(ix, q, false, q.within, false, [], threads, latest, mine) }
+    if f.terms.len() > 1 {
+        let n = ix.words()
+        let pieces = if n < SHARE_FROM || threads < 2 { 1 } else { threads * 4 }
+        let step = n / pieces + 1
+        let parts = std.tasks.for_n_bounded(pieces, threads, { k => join_terms(f.terms, std.num.min(k * step, n), std.num.min((k + 1) * step, n)) })
+        f.all = Vec.with_capacity(n)
+        f.missing = Vec.with_capacity(n)
+        for p in parts {
+            f.all.append_copy(p.0)
+            f.missing.append_copy(p.1)
+        }
+    }
+    f
+}
+
+/// True when the folders above `at` hold every query word in `need`, one bit a word.
+/// Only asked for entries whose own name matched something, so few paths are ever walked.
+fn climb(ix: engine.index.Index, at: u64, f: Fit, need: u8) -> bool {
+    let bits: u8 = 0
+    let p = ix.parent[at]
+    while p != engine.index.NONE && bits & need != need {
+        let i = p.to_u64()
+        let w = ix.word[i].to_u64()
+        // Scattered letters do not count for a folder above.
+        for t in 0..std.num.min(f.terms.len(), FOLDER_WORDS) { if f.terms[t][w].to_i64() >= engine.score.INSIDE - 80 { bits |= 1u8 << t.to_u8() } }
+        if f.within.len() > 0 && f.within[w] > 0 { bits |= WITHIN }
+        p = ix.parent[i]
+    }
+    bits & need == need
+}
+
+fn passes(ix: engine.index.Index, i: u64, q: engine.query.Query, dir: bool) -> bool {
+    if ix.mtime[i] < q.since { return false }
+    if q.min_size > 0 || q.max_size < std.u64.MAX {
+        if dir { return false }
+        let size = engine.index.unpack_size(ix.size[i])
+        if size < q.min_size || size > q.max_size { return false }
+    }
+    if q.content.len() > 0 {
+        // Reading files is the slow part, so clutter and formats without plain text stay out.
+        if dir || ix.flags[i] & (engine.index.NOISY | engine.index.CLOUD) != 0 || !engine.query.has_text(engine.text.ext_of(ix.name(i))) { return false }
+        if engine.index.unpack_size(ix.size[i]) > MAX_TEXT { return false }
+    }
+    if q.ext.len() > 0 && (dir || !engine.text.same_name(engine.text.ext_of(ix.name(i)), q.ext)) { return false }
+    match q.group {
+        .Any => true
+        .Folder => dir
+        .File => !dir
+        .App => false
+        other => !dir && engine.query.group_for_ext(engine.text.ext_of(ix.name(i))) == other
+    }
+}
+
+/// Scans entries `from..to`. `latest` is checked every 4,096 entries, so a newer query ends an old
+/// scan at once.
+fn scan(ix: engine.index.Index, q: engine.query.Query, o: Options, f: Fit, from: u64, to: u64, now: u32, latest: std.sync.Atomic<u64>, mine: u64) -> Vec<Hit> {
+    let best: Vec<Hit> = []
+    if o.limit == 0 { return best }
+    let floor: i64 = 0
+    let filtered = q.filtered()
+    let n = f.terms.len()
+    let one = n == 1
+    let fits: [u16] = if one { f.terms[0].view_of() } else { f.all.view_of() }
+    let base: i64 = if one { 0 } else { BASE }
+    let words = ix.word.view_of()
+    let flags = ix.flags.view_of()
+    for at in from..to {
+        if at & 4095 == 0 && over(latest, mine) { break }
+        let w = words[at].to_u64()
+        let s: i64 = 300
+        if n > 0 {
+            if fits[w] == 0 { continue }
+            s = fits[w].to_i64() - base
+            if s + MAX_BONUS <= floor { continue }
+        }
+        if flags[at] & (engine.index.DEAD | engine.index.ROOT) != 0 { continue }
+        let dir = flags[at] & engine.index.DIR != 0
+        if (dir && !o.folders) || (!dir && !o.files) { continue }
+        let missing: u8 = if q.within.len() > 0 { WITHIN } else { 0 }
+        if n > 1 { missing |= f.missing[w] }
+        if filtered && !passes(ix, at, q, dir) { continue }
+        s += bonus(ix, at, flags[at], dir, now)
+        if s <= floor { continue }
+        s -= std.num.min(ix.depth(at).to_i64() * 4, 60)
+        if s <= floor { continue }
+        if missing != 0 && !climb(ix, at, f, missing) { continue }
+        best.insert_top_k(Hit { id: at.to_u32(), score: s }, o.limit, { a, b => a.score > b.score })
+        if best.len() == o.limit { floor = best[o.limit - 1].score }
+    }
+    best
+}
+
+/// Below this many items one thread is faster than sharing the work out.
+const SHARE_FROM: u64 = 30_000
+
+/// Runs a query over the whole index, on up to `threads` threads for large indexes. Scattered-letter
+/// matches cost the most and matter least, so they are only looked for when clear ones run short.
+pub fn run(ix: engine.index.Index, q: engine.query.Query, o: Options, now: u32, threads: u64, latest: std.sync.Atomic<u64>, mine: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    let clear = fit(ix, q, false, [], threads, latest, mine)
+    let best = pass(ix, q, o, clear, now, threads, latest, mine)
+    if best.len() >= o.limit || q.terms.len() == 0 || over(latest, mine) { return best }
+    pass(ix, q, o, fit(ix, q, true, clear.terms, threads, latest, mine), now, threads, latest, mine)
+}
+
+fn pass(ix: engine.index.Index, q: engine.query.Query, o: Options, f: Fit, now: u32, threads: u64, latest: std.sync.Atomic<u64>, mine: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    // A word that fits no name anywhere cannot lead to a result.
+    for t in f.terms { if !t.any({ x => x > 0 }) { return [] } }
+    if q.within.len() > 0 && !f.within.any({ x => x > 0 }) { return [] }
+    let n = ix.len()
+    if n < SHARE_FROM || threads < 2 { return scan(ix, q, o, f, 0, n, now, latest, mine) }
+    let pieces = threads * 4
+    let step = n / pieces + 1
+    let parts = std.tasks.for_n_bounded(pieces, threads, { k => scan(ix, q, o, f, std.num.min(k * step, n), std.num.min((k + 1) * step, n), now, latest, mine) })
+    merge(move parts, o.limit)
+}
+
+/// Small nudges that order equal matches: folders and recent changes.
+fn bonus(ix: engine.index.Index, i: u64, flags: u8, dir: bool, now: u32) -> i64 {
+    let b: i64 = 0
+    if dir { b += 25 }
+    if flags & engine.index.NOISY != 0 { b -= 150 }
+    let m = ix.mtime[i]
+    if m > 0 && now > m {
+        let days = (now - m) / 86_400
+        b += if days < 2 { 45 } else if days < 14 { 30 } else if days < 90 { 15 } else { 0 }
+    }
+    b
+}
+
+/// Merges the best lists of parallel scans.
+pub fn merge(move parts: Vec<Vec<Hit>>, limit: u64) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    for p in move parts { all.append_move(move p) }
+    all.sort_by { a, b => b.score.cmp(a.score) }
+    all.truncate(limit)
+    all
+}
+
+
+fn all(ix: engine.index.Index, text: str) -> Vec<Hit> needs { std.tasks.Tasks } {
+    let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+    let q = engine.query.parse(text, 0)
+    let o = Options { limit: 10, files: true, folders: true }
+    run(ix, q, o, 10, 1, clock, 1)
+}
+
+test "ranking over a small tree" {
+    provide { std.tasks.PoolTasks } {
+    let ix = engine.index.Index.new()
+    let root = ix.add_root("C:\\me")
+    let inv = ix.add(root, "Invoices", engine.index.DIR, 0, 1)
+    let _ = ix.add(inv, "march.pdf", 0, 100, 1)
+    let _ = ix.add(root, "march madness.txt", 0, 100, 1)
+    let _ = ix.add(root, "unrelated.txt", 0, 100, 1)
+    let one = all(ix, "march")
+    assert one.len() == 2
+    assert one[0].id == 2
+    let two = all(ix, "invoices march")
+    assert two.len() == 1
+    assert two[0].id == 2
+    assert all(ix, "march invoices").len() == 1
+    assert all(ix, "ext:pdf").len() == 1
+    assert all(ix, "kind:folder").len() == 1
+    assert all(ix, "in:invoices ext:pdf").len() == 1
+    assert all(ix, "in:nowhere ext:pdf").len() == 0
+    }
+}
+
+test "parallel and single scans agree" {
+    provide { std.tasks.PoolTasks } {
+        let ix = engine.index.Index.new()
+        let root = ix.add_root("C:\\")
+        for i in 0..70_000u64 { let _ = ix.add(root, "f${i} plan.txt", 0, 1, 1) }
+        let _ = ix.add(root, "plan", 0, 1, 1)
+        let q = engine.query.parse("plan", 0)
+        let o = Options { limit: 5, files: true, folders: true }
+        let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+            let a = run(ix, q, o, 10, 1, clock, 1)
+        let b = run(ix, q, o, 10, 4, clock, 1)
+        assert a[0].id == 70_001
+        assert b[0].id == 70_001
+        for i in 0..5u64 { assert a[i].score == b[i].score }
+    }
+}
+
+test "a stopped scan returns early" {
+    let ix = engine.index.Index.new()
+    let root = ix.add_root("C:\\")
+    let _ = ix.add(root, "a.txt", 0, 1, 1)
+    let o = Options { limit: 5, files: true, folders: true }
+    let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(2)
+    provide { std.tasks.PoolTasks } { assert run(ix, engine.query.parse("a", 0), o, 0, 1, clock, 1).len() == 0 }
+}
+
+test "endings filter with and without words" {
+    provide { std.tasks.PoolTasks } {
+        let ix = engine.index.Index.new()
+        let r = ix.add_root("C:\\")
+        let d = ix.add(r, "plan.pdf", engine.index.DIR, 0, 0)
+        let _ = ix.add(d, "plan.pdf", 0, 1, 1)
+        let _ = ix.add(d, "plan.txt", 0, 1, 1)
+        let _ = ix.add(d, "sun.PNG", 0, 1, 1)
+        assert all(ix, "ext:pdf").len() == 1
+        assert all(ix, "ext:pdf plan").len() == 1
+        assert all(ix, "kind:image").len() == 1
+        assert all(ix, "kind:image plan").len() == 0
+        assert all(ix, "kind:document plan pdf").len() >= 1
+    }
+}

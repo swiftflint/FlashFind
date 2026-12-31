@@ -1,0 +1,6 @@
+/// The search engine: index, ranking, query parsing and calculator.
+/// It has no `ffi`, `caps` or dependencies, so the compiler rejects any call to Windows, the disk or the UI from here.
+Package {
+    name: "engine"
+    version: "0.1.0"
+}

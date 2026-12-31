@@ -1,0 +1,213 @@
+namespace engine.score
+
+/// Score bands. Exact beats prefix, prefix beats a word start, and every substring beats a scattered match.
+pub const EXACT: i64 = 1000
+pub const PREFIX: i64 = 820
+pub const WORD: i64 = 700
+pub const INSIDE: i64 = 520
+pub const FUZZY_TOP: i64 = 440
+
+/// A matched byte range of a name.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// True where a word starts: after a separator, at a camelCase hump, or where digits begin.
+@inline
+fn boundary(s: [u8], i: u64) -> bool {
+    if i == 0 { return true }
+    let p = s[i - 1]
+    let c = s[i]
+    if !engine.text.is_alpha(p) && !engine.text.is_digit(p) && p < 0x80 { return true }
+    if c >= 'A' && c <= 'Z' && p >= 'a' && p <= 'z' { return true }
+    engine.text.is_digit(c) && !engine.text.is_digit(p)
+}
+
+@inline
+fn eq_at(s: [u8], at: u64, t: [u8]) -> bool {
+    if at + t.len() > s.len() { return false }
+    let j: u64 = 0
+    while j < t.len() {
+        if engine.text.fold(s[at + j]) != t[j] { return false }
+        j += 1
+    }
+    true
+}
+
+/// The best substring position: the first word start, else the first occurrence.
+fn find_best(s: [u8], t: [u8]) -> Option<u64> {
+    if t.len() == 0 || t.len() > s.len() { return .None }
+    let first: Option<u64> = .None
+    let c0 = t[0]
+    let i: u64 = 0
+    let last = s.len() - t.len()
+    while i <= last {
+        if engine.text.fold(s[i]) == c0 && eq_at(s, i, t) {
+            if boundary(s, i) { return .Some(i) }
+            if first is .None { first = .Some(i) }
+        }
+        i += 1
+    }
+    first
+}
+
+/// The tightest run containing `t` as a subsequence that ends at its first possible end.
+fn window(s: [u8], t: [u8]) -> Option<Span> {
+    let j: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && j < t.len() {
+        if engine.text.fold(s[i]) == t[j] { j += 1 }
+        i += 1
+    }
+    if j < t.len() { return .None }
+    let to = i
+    while j > 0 {
+        i -= 1
+        if engine.text.fold(s[i]) == t[j - 1] { j -= 1 }
+    }
+    .Some(Span { from: i, to })
+}
+
+/// Matches `t` against the starts of consecutive words, so "vsc" finds "Visual Studio Code".
+/// Answers where the run begins. Skipping words is not allowed: it matches almost any long name.
+fn initials(s: [u8], t: [u8]) -> Option<u64> {
+    let j: u64 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if !boundary(s, i) { continue }
+        let c = engine.text.fold(s[i])
+        // The separator itself is not a word start worth matching.
+        if !engine.text.is_alpha(c) && !engine.text.is_digit(c) && c < 0x80 { continue }
+        if c != t[j] { j = 0 }
+        if c == t[j] {
+            if j == 0 { from = i }
+            j += 1
+            if j == t.len() { return .Some(from) }
+        }
+    }
+    .None
+}
+
+/// Scores one folded term against one name; 0 means no match. `name` keeps its case for camelCase.
+pub fn term(name: [u8], t: [u8]) -> i64 { graded(name, t, true) }
+
+/// `term`, leaving out the scattered matches unless `loose` is set. They cost the most to look for,
+/// so a scan drops them once its list is full of better ones.
+pub fn graded(name: [u8], t: [u8], loose: bool) -> i64 {
+    if t.len() == 0 || t.len() > name.len() { return 0 }
+    if find_best(name, t) is .Some(at) {
+        let rest = (name.len() - t.len()).to_i64()
+        if at == 0 {
+            if rest == 0 { return EXACT }
+            let ext = engine.text.ext_of(name)
+            if ext.len() > 0 && t.len() + ext.len() + 1 == name.len() { return EXACT - 20 }
+            // A whole leading word ("Word" in "Word 2021") beats a cut one ("Word" in "Wordpad").
+            let whole = !engine.text.is_alpha(name[t.len()])
+            return PREFIX + (if whole { 40 } else { 0 }) - std.num.min(rest, 60)
+        }
+        if boundary(name, at) { return WORD - std.num.min(rest, 60) - std.num.min(at.to_i64(), 40) }
+        return INSIDE - std.num.min(rest, 60) - std.num.min(at.to_i64(), 20)
+    }
+    if loose { scattered(name, t) } else { 0 }
+}
+
+/// Scores a match of scattered letters, for a name that does not hold `t` in one piece.
+pub fn scattered(name: [u8], t: [u8]) -> i64 {
+    if t.len() < 2 || t.len() > name.len() { return 0 }
+    if initials(name, t) is .Some(_) { return FUZZY_TOP + 80 - std.num.min((name.len() - t.len()).to_i64(), 60) }
+    if t.len() < 3 { return 0 }
+    let .Some(w) = window(name, t) else { return 0 }
+    let gaps = w.to - w.from - t.len()
+    // Wide, scattered matches are noise in a large index.
+    if gaps > t.len() { return 0 }
+    let lead: i64 = if boundary(name, w.from) { 60 } else { 0 }
+    std.num.max(FUZZY_TOP - 60 + lead - gaps.to_i64() * 24 - std.num.min((name.len() - t.len()).to_i64(), 60), 1)
+}
+
+/// Like `term`, but forgives one swapped, missing, extra or wrong letter at the start of a word.
+/// Used for applications, where the list is short and a near miss is worth showing.
+pub fn forgiving(name: [u8], t: [u8]) -> i64 {
+    let s = term(name, t)
+    if s > 0 || t.len() < 4 { return s }
+    for i in 0..name.len() {
+        if boundary(name, i) && near(name[i..], t) { return 300 - std.num.min(i.to_i64(), 40) }
+    }
+    0
+}
+
+/// True when `t` is within one edit of a prefix of `s`.
+fn near(s: [u8], t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() && i < s.len() && engine.text.fold(s[i]) == t[i] { i += 1 }
+    if i == t.len() { return true }
+    if i == 0 { return false }
+    // swapped
+    if i + 1 < t.len() && i + 1 < s.len() && engine.text.fold(s[i]) == t[i + 1] && engine.text.fold(s[i + 1]) == t[i] {
+        if eq_at(s, i + 2, t[i + 2..]) { return true }
+    }
+    // wrong letter, extra typed letter, missing typed letter
+    if eq_at(s, i + 1, t[i + 1..]) { return true }
+    if eq_at(s, i, t[i + 1..]) { return true }
+    eq_at(s, i + 1, t[i..])
+}
+
+/// The ranges of `name` that `t` matched, for emphasis in the result list.
+pub fn spans(name: [u8], t: [u8], mut out: Vec<Span>) {
+    if find_best(name, t) is .Some(at) {
+        out.push(Span { from: at, to: at + t.len() })
+        return
+    }
+    if t.len() < 2 { return }
+    let j: u64 = 0
+    if initials(name, t) is .Some(start) {
+        for i in start..name.len() {
+            if j < t.len() && engine.text.fold(name[i]) == t[j] && boundary(name, i) {
+                out.push(Span { from: i, to: i + 1 })
+                j += 1
+            }
+        }
+        return
+    }
+    let .Some(w) = window(name, t) else { return }
+    for i in w.from..w.to {
+        if j < t.len() && engine.text.fold(name[i]) == t[j] {
+            out.push(Span { from: i, to: i + 1 })
+            j += 1
+        }
+    }
+}
+
+test "exact beats prefix beats word start beats inside beats fuzzy" {
+    let exact = term("notes", "notes")
+    let stem = term("notes.txt", "notes")
+    let prefix = term("notes-2024.txt", "notes")
+    let word = term("my notes.txt", "notes")
+    let inside = term("footnotes.txt", "notes")
+    let fuzzy = term("n-o-tes.txt", "notes")
+    assert exact > stem
+    assert stem > prefix
+    assert prefix > word
+    assert word > inside
+    assert inside > fuzzy
+    assert fuzzy > 0
+}
+
+test "initials, camelCase and noise" {
+    assert term("Visual Studio Code", "vsc") > 0
+    assert term("getUserName.ts", "name") > term("filename.ts", "name")
+    assert term("a long unrelated document about zebras.txt", "lzt") == 0
+    assert term("short", "much longer than the name") == 0
+}
+
+test "one typo is forgiven for applications" {
+    assert forgiving("Google Chrome", "chorme") > 0
+    assert forgiving("Notepad", "notpad") > 0
+    assert forgiving("Calculator", "calxulator") > 0
+    assert forgiving("Paint", "steam") == 0
+}
+
+test "emphasis spans cover what matched" {
+    let out: Vec<Span> = []
+    spans("Visual Studio Code", "vsc", mut out)
+    assert out.len() == 3
+    assert out[1] == Span { from: 7, to: 8 }
+}

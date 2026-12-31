@@ -1,0 +1,209 @@
+namespace engine.query
+
+@derive(Copy, Eq, Show)
+pub enum Group { Any, Folder, File, Image, Video, Audio, Document, Code, Archive, App }
+
+pub struct Term { pub bytes: Vec<u8>, pub mask: u32 }
+
+/// A parsed query: free terms plus filters such as `ext:pdf`, `kind:image`, `in:downloads`,
+/// `size:>10mb`, `date:week` and `content:invoice`.
+pub struct Query {
+    pub text: str
+    pub terms: Vec<Term>
+    pub group: Group
+    pub ext: Vec<u8>
+    pub within: Vec<u8>
+    pub content: str
+    pub min_size: u64
+    pub max_size: u64
+    /// Unix seconds; 0 means any date.
+    pub since: u32
+}
+
+pub fn Query.filtered(q: Query) -> bool {
+    q.group != .Any || q.ext.len() > 0 || q.within.len() > 0 || q.min_size > 0 || q.max_size < std.u64.MAX || q.since > 0 || q.content.len() > 0
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.terms.len() == 0 && !q.filtered() }
+
+fn size_value(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < b.len() && engine.text.is_digit(b[i]) && n < 1_000_000_000 {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    if i == 0 { return .None }
+    let unit: view str = s[i..]
+    let mul: u64 = match unit {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1_048_576,
+        "g" | "gb" => 1_073_741_824,
+        _ => 0,
+    }
+    if mul == 0 { .None } else { .Some(n * mul) }
+}
+
+fn group_of(s: str) -> Option<Group> {
+    match s {
+        "folder" | "folders" | "dir" => .Some(.Folder),
+        "file" | "files" => .Some(.File),
+        "image" | "images" | "photo" | "picture" => .Some(.Image),
+        "video" | "videos" => .Some(.Video),
+        "audio" | "music" => .Some(.Audio),
+        "doc" | "document" | "documents" => .Some(.Document),
+        "code" => .Some(.Code),
+        "archive" | "zip" => .Some(.Archive),
+        "app" | "apps" => .Some(.App),
+        _ => .None,
+    }
+}
+
+fn since_of(s: str, now: u64) -> Option<u32> {
+    let day: u64 = 86_400
+    let back = match s {
+        "today" => day,
+        "yesterday" => 2 * day,
+        "week" => 7 * day,
+        "month" => 31 * day,
+        "year" => 366 * day,
+        _ => 0,
+    }
+    if back == 0 || back > now { .None } else { .Some((now - back).to_u32()) }
+}
+
+/// Splits on spaces, keeping "quoted text" together.
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let quoted = false
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '"' {
+            quoted = !quoted
+        } else if (b == ' ' || b == '\t') && !quoted {
+            if cur.len() > 0 {
+                out.push(std.text.from_utf8_lossy(cur))
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+    }
+    if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur)) }
+    out
+}
+
+/// Parses what the user typed. A filter that does not parse is searched for as plain text.
+pub fn parse(raw: str, now: u64) -> Query {
+    let q = Query { text: raw.trim(), terms: [], group: .Any, ext: [], within: [], content: "", min_size: 0, max_size: std.u64.MAX, since: 0 }
+    let list = words(raw)
+    for w in list {
+        let used = false
+        if (try w.find(":")).ok() is .Some(at) && at > 0 && at + 1 < w.len() {
+            let key = std.text.lower(w[..at])
+            let value = std.text.lower(w[at + 1..])
+            match key {
+                "ext" => {
+                    let v: view str = if value.starts_with(".") { value[1..] } else { value[0..] }
+                    q.ext = []
+                    q.ext.push_bytes(v)
+                    used = true
+                }
+                "in" => {
+                    q.within = engine.text.fold_bytes(value)
+                    used = true
+                }
+                "content" => {
+                    q.content = value.clone()
+                    used = true
+                }
+                "kind" | "type" => {
+                    if group_of(value) is .Some(g) {
+                        q.group = g
+                        used = true
+                    }
+                }
+                "date" | "modified" => {
+                    if since_of(value, now) is .Some(t) {
+                        q.since = t
+                        used = true
+                    }
+                }
+                "size" => {
+                    if value.starts_with("<") {
+                        if size_value(value[1..]) is .Some(n) {
+                            q.max_size = n
+                            used = true
+                        }
+                    } else {
+                        let v = if value.starts_with(">") { value[1..].clone() } else { value.clone() }
+                        if size_value(v) is .Some(n) {
+                            q.min_size = n
+                            used = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !used {
+            let bytes = engine.text.fold_bytes(w)
+            let mask = engine.text.term_mask(bytes)
+            q.terms.push(Term { bytes: move bytes, mask })
+        }
+    }
+    q
+}
+
+/// The group an extension belongs to; `File` when it has no special group.
+pub fn group_for_ext(ext: [u8]) -> Group {
+    if ext.len() == 0 || ext.len() > 8 { return .File }
+    let e = std.text.from_utf8_lossy(engine.text.fold_bytes(ext))
+    match e {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "heic" | "tif" | "tiff" | "psd" | "avif" | "raw" => .Image,
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "flv" => .Video,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "wma" | "opus" => .Audio,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf" | "odt" | "ods" | "csv" | "epub" | "log" => .Document,
+        "js" | "ts" | "tsx" | "jsx" | "php" | "py" | "rs" | "c" | "h" | "cpp" | "cs" | "java" | "go" | "rb" | "html" | "css" | "scss" | "json" | "xml" | "yml" | "yaml" | "toml" | "sql" | "sh" | "ps1" | "bat" | "blood" | "vue" | "swift" | "kt" => .Code,
+        "zip" | "rar" | "7z" | "gz" | "tar" | "xz" | "bz2" | "iso" | "cab" => .Archive,
+        _ => .File,
+    }
+}
+
+/// Files `content:` can read: plain text, code, and the zipped XML of Office and OpenDocument.
+pub fn has_text(ext: [u8]) -> bool {
+    if ext.len() == 0 || ext.len() > 8 { return false }
+    if group_for_ext(ext) == .Code { return true }
+    let e = std.text.from_utf8_lossy(engine.text.fold_bytes(ext))
+    e == "txt" || e == "md" || e == "csv" || e == "log" || e == "ini" || e == "cfg" || e == "conf" || e == "env" || zipped_text(ext)
+}
+
+pub fn zipped_text(ext: [u8]) -> bool {
+    engine.text.same_name(ext, "docx") || engine.text.same_name(ext, "xlsx") || engine.text.same_name(ext, "pptx") || engine.text.same_name(ext, "odt") || engine.text.same_name(ext, "ods")
+}
+
+test "filters parse and bad filters fall back to text" {
+    let q = parse("report ext:.PDF size:>10mb date:week in:Downloads", 1_000_000)
+    assert q.terms.len() == 1
+    assert std.slice.eq(q.ext, "pdf")
+    assert q.min_size == 10_485_760
+    assert q.since == 395_200
+    assert std.slice.eq(q.within, "downloads")
+    let bad = parse("size:huge kind:nonsense", 0)
+    assert bad.terms.len() == 2
+    assert !bad.filtered()
+}
+
+test "quotes keep spaces" {
+    let q = parse("\"annual report\" 2024", 0)
+    assert q.terms.len() == 2
+    assert std.slice.eq(q.terms[0].bytes, "annual report")
+}
+
+test "extension groups" {
+    assert group_for_ext("JPG") == .Image
+    assert group_for_ext("xyz") == .File
+}

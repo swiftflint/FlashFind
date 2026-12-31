@@ -1,0 +1,79 @@
+/// The words inside Office and OpenDocument files, which are zip archives of XML.
+namespace engine.office
+
+fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+
+fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | (u16_at(b, i + 2) << 16) }
+
+/// Parts that hold the words people search for.
+fn wanted(name: str) -> bool {
+    name == "word/document.xml" || name == "xl/sharedStrings.xml" || name == "content.xml" || (name.starts_with("ppt/slides/slide") && name.ends_with(".xml"))
+}
+
+/// The most XML unpacked from one file; a small archive can claim to hold gigabytes.
+const MOST: u64 = 16_777_216
+
+/// Returns the text, or an empty string when the file is damaged, encrypted or not such an archive.
+pub fn words(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    if b.len() < 22 { return "" }
+    // The end record sits last, behind a comment of at most 64 KB.
+    let at = b.len() - 22
+    let lowest = if at > 65_535 { at - 65_535 } else { 0 }
+    while u32_at(b, at) != 0x0605_4B50 {
+        if at == lowest { return "" }
+        at -= 1
+    }
+    let n = u16_at(b, at + 10)
+    let p = u32_at(b, at + 16)
+    let left = MOST
+    for _ in 0..n {
+        if p + 46 > b.len() || u32_at(b, p) != 0x0201_4B50 { break }
+        let method = u16_at(b, p + 10)
+        let packed = u32_at(b, p + 20)
+        let full = u32_at(b, p + 24)
+        let name_len = u16_at(b, p + 28)
+        let head = u32_at(b, p + 42)
+        if p + 46 + name_len > b.len() { break }
+        let name = std.text.from_utf8_lossy(b[p + 46..p + 46 + name_len])
+        p += 46 + name_len + u16_at(b, p + 30) + u16_at(b, p + 32)
+        if !wanted(name) || full > left || head + 30 > b.len() { continue }
+        let from = head + 30 + u16_at(b, head + 26) + u16_at(b, head + 28)
+        if from + packed > b.len() { continue }
+        if method == 0 { strip(b[from..from + packed], mut out) } else if method == 8 {
+            if (try std.compress.deflate.inflate_raw(b[from..from + packed], left)).ok() is .Some(xml) {
+                left -= std.num.min(left, xml.len())
+                strip(xml, mut out)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Drops the tags. Words split over several runs join up; paragraphs and cells stay apart.
+fn strip(xml: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < xml.len() {
+        if xml[i] != '<' {
+            out.push(xml[i])
+            i += 1
+            continue
+        }
+        let end = i
+        while end < xml.len() && xml[end] != '>' { end += 1 }
+        if end > i + 2 && xml[i + 1] == '/' && (xml[end - 1] == 'p' || xml[end - 1] == 'i') { out.push(' ') }
+        i = end + 1
+    }
+}
+
+test "tags go, split words join, paragraphs part" {
+    let out: Vec<u8> = []
+    strip("<w:p><w:r><w:t>quar</w:t></w:r><w:r><w:t>terly</w:t></w:r></w:p><w:p><w:t>plan</w:t></w:p>", mut out)
+    assert std.slice.eq(out, "quarterly plan ")
+}
+
+test "damaged archives give nothing" {
+    assert words("PK") == ""
+    let junk: Vec<u8> = Vec.filled(300, 0x50)
+    assert words(junk) == ""
+}
