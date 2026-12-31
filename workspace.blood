@@ -1,0 +1,7 @@
+/// FlashFind workspace. `engine` is pure; `winfs` holds the filesystem FFI; `app` is the launcher.
+Workspace {
+    members: ["engine", "store", "winfs", "app", "bench"]
+    toolchain: "0.0.28"
+    // `watch` (folder change notifications) reads ignore files through `walk`.
+    grants: [ Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true } ]
+}

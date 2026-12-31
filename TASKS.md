@@ -1,0 +1,24 @@
+# Tasks
+
+- [x] Pin Blood 0.0.28, native window test
+- [x] Engine: index, ranking, query language, calculator
+- [x] Launcher window, Alt + Space, keyboard, themes, previews
+- [x] Apps, files, folders, settings pages, commands, web row, history
+- [x] Settings window with ten sections
+- [x] Whole-drive index, journal catch-up, content search in Office files
+- [x] Per-user installer
+- [x] File-table read in bulk, started from the app: 97 s, no files found missing
+- [x] First-start message, setup offers the fast read, live changes while open, screen reader text
+- [x] Faster loading of the saved index
+- [x] MIT license
+- [x] Blood and Unicode license notices
+- [x] Store edition (free signing), tested as an installed package
+- [ ] Build workflow: first run once the repository exists
+- [ ] Linux and Mac editions: `engine` and `store` compile for both; window, file walk, change watching and setup are Windows only
+- [ ] Setup tried on the real Windows profile, and on other PCs
+- [x] Public repository and first release
+- [ ] Code signing (docs/releasing.md)
+- [x] Comparison with Windows Search, Everything and Flow Launcher
+- [ ] Comparison with PowerToys (its installer failed)
+- [x] New design: two panels, stage card, filters
+- [x] Final measurements in docs/benchmarks.md
