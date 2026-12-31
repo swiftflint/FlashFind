@@ -1,0 +1,43 @@
+namespace store
+
+test "an index comes back exactly as it was saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("ffstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/index.db"
+        assert load_index(path)? is .None
+        let ix = engine.index.Index.new()
+        let root = ix.add_root("C:\\me")
+        for i in 0..5000u64 { let _ = ix.add(root, "file ${i}.txt", 0, i.to_u32(), 7) }
+        save_index(path, ix, "key", "C: 1 2")?
+        save_marks(path, "C: 1 9")?
+        let .Some(back) = load_index(path)? else { fail std.Malformed { at: 0 } }
+        assert back.key == "key"
+        assert back.marks == "C: 1 9"
+        assert back.index.len() == 5001
+        assert back.index.path(4000) == ix.path(4000)
+        assert std.slice.eq(back.index.names, ix.names)
+    }
+}
+
+test "settings and usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("ffuser")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/user.db"
+        save_settings(path, [("theme", "dark")])?
+        save_settings(path, [("theme", "light")])?
+        let s = load_settings(path)?
+        assert s.len() == 1
+        assert s[0].1 == "light"
+        record_use(path, "a", "A", 1, 10)?
+        record_use(path, "b", "B", 1, 20)?
+        record_use(path, "a", "A", 1, 30)?
+        let u = load_usage(path, 10)?
+        assert u.len() == 2
+        assert u[0].target == "a"
+        assert u[0].count == 2
+        clear_usage(path)?
+        assert load_usage(path, 10)?.len() == 0
+    }
+}

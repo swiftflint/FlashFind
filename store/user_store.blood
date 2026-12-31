@@ -1,0 +1,86 @@
+/// Settings and launch history. Kept apart from the index file, which can be deleted at any time.
+namespace store
+
+/// Something the user opened before.
+pub struct Usage {
+    pub target: str
+    pub title: str
+    pub kind: i64
+    pub count: u64
+    /// Unix seconds of the last use.
+    pub last: u64
+}
+
+fn setup(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS usage(target TEXT PRIMARY KEY, title TEXT, kind INTEGER, count INTEGER, last INTEGER)")?
+}
+
+pub fn load_settings(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    setup(mut db)?
+    let r = db.query("SELECT key, value FROM settings")?
+    let out: Vec<(str, str)> = []
+    for i in 0..r.len() { out.push((text(r, i, 0), text(r, i, 1))) }
+    out
+}
+
+pub fn save_settings(path: str, pairs: [(str, str)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    setup(mut db)?
+    let _ = db.exec("BEGIN")?
+    for i in 0..pairs.len() {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(pairs[i].0), bsqlite.OwnedVal.text(pairs[i].1)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO settings VALUES(?,?)", p.view_of())?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+/// The most recently used items, newest first.
+pub fn load_usage(path: str, limit: u64) -> Vec<Usage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    setup(mut db)?
+    let r = db.query("SELECT target, title, kind, count, last FROM usage ORDER BY last DESC LIMIT ${limit}")?
+    let out: Vec<Usage> = []
+    for i in 0..r.len() {
+        out.push(Usage { target: text(r, i, 0), title: text(r, i, 1), kind: int(r, i, 2), count: positive(r, i, 3), last: positive(r, i, 4) })
+    }
+    out
+}
+
+pub fn record_use(path: str, target: str, title: str, kind: i64, now: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    setup(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(now.to_i64()), bsqlite.OwnedVal.text(target)]
+    let n = db.exec_params("UPDATE usage SET count = count + 1, last = ? WHERE target = ?", p.view_of())?
+    if n == 0 {
+        let q: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(target), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.Int(kind), bsqlite.OwnedVal.Int(now.to_i64())]
+        let _ = db.exec_params("INSERT INTO usage VALUES(?,?,?,1,?)", q.view_of())?
+    }
+}
+
+pub fn clear_usage(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    setup(mut db)?
+    let _ = db.exec("DELETE FROM usage")?
+}
+
+fn text(r: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(c) = r.cell(row, col) else { return "" }
+    c.as_str() ?? ""
+}
+
+fn int(r: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(c) = r.cell(row, col) else { return 0 }
+    c.as_i64() ?? 0
+}
+
+fn positive(r: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let v = int(r, row, col)
+    if v < 0 { 0 } else { v.to_u64() }
+}

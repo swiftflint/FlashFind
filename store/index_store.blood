@@ -1,0 +1,148 @@
+/// Keeps the index in SQLite as one-megabyte column segments. The index is a cache: any problem
+/// reading it means "build it again", never a wrong result.
+namespace store
+
+const SEGMENT: u64 = 1_048_576
+
+pub struct Saved {
+    pub index: engine.index.Index
+    /// The settings the index was built with.
+    pub key: str
+    /// Journal positions, one line per drive: `C: <journal> <next>`.
+    pub marks: str
+}
+
+fn to_bytes(v: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(v.len() * 4, 0)
+    for i in 0..v.len() { std.bytes.store_u32_le_slice(mut out, i * 4, v[i]) }
+    out
+}
+
+fn from_bytes(b: [u8]) -> Vec<u32> {
+    let n = b.len() / 4
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.bytes.load_u32_le(b, i * 4)) }
+    out
+}
+
+fn write_column(mut db: bsqlite.Database, kind: str, data: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at: u64 = 0
+    let n: i64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + SEGMENT, data.len())
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.Int(n), bsqlite.OwnedVal.blob(data[at..end])]
+        let _ = db.exec_params("INSERT INTO seg VALUES(?,?,?)", p.view_of())?
+        at = end
+        n += 1
+    }
+}
+
+fn read_column(mut db: bsqlite.Database, kind: str, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let n: i64 = 0
+    loop {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.Int(n)]
+        let r = db.query_params("SELECT data FROM seg WHERE kind=? AND n=?", p.view_of())?
+        let .Some(c) = r.cell(0, 0) else { break }
+        let .Some(b) = c.as_blob() else { break }
+        out.push_bytes(b)
+        n += 1
+    }
+    out
+}
+
+fn put_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO meta VALUES(?,?)", p.view_of())?
+}
+
+fn get_meta(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let r = db.query_params("SELECT value FROM meta WHERE key=?", p.view_of())?
+    let .Some(c) = r.cell(0, 0) else { return "" }
+    c.as_str() ?? ""
+}
+
+fn create(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS seg(kind TEXT, n INTEGER, data BLOB, PRIMARY KEY(kind, n))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")?
+}
+
+/// Replaces the stored index in one transaction, so a crash leaves the old one in place.
+pub fn save_index(path: str, ix: engine.index.Index, key: str, marks: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    create(mut db)?
+    let _ = db.exec("BEGIN")?
+    let _ = db.exec("DELETE FROM seg")?
+    write_column(mut db, "names", ix.names)?
+    write_column(mut db, "off", to_bytes(ix.off))?
+    write_column(mut db, "word", to_bytes(ix.word))?
+    write_column(mut db, "parent", to_bytes(ix.parent))?
+    write_column(mut db, "flags", ix.flags)?
+    write_column(mut db, "mask", to_bytes(ix.mask))?
+    write_column(mut db, "size", to_bytes(ix.size))?
+    write_column(mut db, "mtime", to_bytes(ix.mtime))?
+    put_meta(mut db, "count", "${ix.len()}")?
+    put_meta(mut db, "names", "${ix.names.len()}")?
+    put_meta(mut db, "words", "${ix.words()}")?
+    put_meta(mut db, "key", key)?
+    put_meta(mut db, "marks", marks)?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Records new journal positions without rewriting the index.
+pub fn save_marks(path: str, marks: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    create(mut db)?
+    put_meta(mut db, "marks", marks)?
+}
+
+/// Loads the stored index, or `.None` when there is none or its columns do not agree. The file is
+/// our own cache, so SQLite's walk over all of it is left out; `sound` checks every number instead.
+pub fn load_index(path: str) -> Option<Saved> needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return .None }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    create(mut db)?
+    let n = std.num.parse_u64(get_meta(mut db, "count")?) ?? 0
+    let bytes = std.num.parse_u64(get_meta(mut db, "names")?) ?? 0
+    let words = std.num.parse_u64(get_meta(mut db, "words")?) ?? 0
+    // Counts past what 32-bit ids can reach are damage, and would only ask for absurd memory.
+    if n == 0 || words == 0 || words > n || n > 0xFFFF_FFF0 || bytes > 0xFFFF_FFFF { return .None }
+    let raw: Vec<Vec<u8>> = []
+    for c in [("off", words + 1), ("word", n), ("parent", n), ("mask", words), ("size", n), ("mtime", n)] {
+        raw.push(read_column(mut db, c.0, c.1 * 4)?)
+    }
+    let wide: Vec<Vec<u32>> = []
+    let done = std.tasks.for_n_bounded(raw.len(), 6, { k => from_bytes(raw[k]) })
+    for v in move done { wide.push(move v) }
+    let ix = engine.index.Index.new()
+    ix.names = read_column(mut db, "names", bytes)?
+    ix.flags = read_column(mut db, "flags", n)?
+    ix.mtime = wide.try_pop() ?? []
+    ix.size = wide.try_pop() ?? []
+    ix.mask = wide.try_pop() ?? []
+    ix.parent = wide.try_pop() ?? []
+    ix.word = wide.try_pop() ?? []
+    ix.off = wide.try_pop() ?? []
+    if !sound(ix, n, words, bytes) { return .None }
+    for f in ix.flags { if f & engine.index.DEAD != 0 { ix.dead += 1 } }
+    let key = get_meta(mut db, "key")?
+    let marks = get_meta(mut db, "marks")?
+    .Some(Saved { index: move ix, key: move key, marks: move marks })
+}
+
+/// Checks every offset and parent once, so later reads cannot run out of bounds.
+fn sound(ix: engine.index.Index, n: u64, words: u64, bytes: u64) -> bool {
+    if ix.names.len() != bytes || ix.off.len() != words + 1 || ix.mask.len() != words || ix.parent.len() != n || ix.flags.len() != n { return false }
+    if ix.word.len() != n || ix.size.len() != n || ix.mtime.len() != n { return false }
+    for w in 0..words { if ix.off[w] > ix.off[w + 1] { return false } }
+    for i in 0..n {
+        if ix.word[i].to_u64() >= words { return false }
+        let p = ix.parent[i]
+        if p != engine.index.NONE && p.to_u64() >= i { return false }
+    }
+    ix.off[words].to_u64() == bytes
+}
